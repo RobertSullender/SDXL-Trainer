@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -10,9 +11,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QContextMenuEvent, QImage, QTextCharFormat
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QInputDialog, QMessageBox, QPushButton,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QInputDialog,
+    QMenu, QMessageBox, QPushButton,
 )
 from PIL import Image
 
@@ -209,6 +212,7 @@ def test_import_skips_upscaling_and_keeps_selection(window, qt_app, tmp_path, mo
                         lambda *a, **k: ([str(path) for path in sorted(sources.glob("*.png"))], ""))
 
     assert window.allow_upscale.isChecked()
+    assert not window.review_crops.isChecked()
     window.allow_upscale.setChecked(False)
     window.save_settings()
     assert desktop.load_settings()["allow_import_upscale"] is False
@@ -225,6 +229,94 @@ def test_import_skips_upscaling_and_keeps_selection(window, qt_app, tmp_path, mo
     assert window.images.count() == 3
     assert window.entry_id == 3
     assert window.status.text() == "Imported 1 image. Skipped 1 requiring upscaling."
+    assert not window.test_errors
+
+
+@pytest.mark.parametrize("import_folder", [False, True])
+def test_manual_crop_review_wires_import_and_cancel(window, qt_app, tmp_path, monkeypatch, import_folder):
+    from sdxl_trainer.dataset import ApprovedCrop
+
+    project, _ = imported_project(tmp_path, 1)
+    window.set_project(project)
+    sources = tmp_path / "originals"
+    sources.mkdir()
+    path = sources / "image.png"
+    original = Image.new("RGB", (1600, 1000), "green")
+    original.paste("red", (0, 960, 1600, 1000))
+    original.save(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(desktop.file_dialogs, "get_existing_directory", lambda *a, **k: str(sources))
+    monkeypatch.setattr(desktop.file_dialogs, "get_open_file_names", lambda *a, **k: ([str(path)], ""))
+
+    reviewed = []
+    results = iter((QDialog.DialogCode.Rejected, QDialog.DialogCode.Accepted))
+
+    class Review:
+        def __init__(self, inputs, fit, background, *, allow_upscale, parent):
+            reviewed.append((inputs, fit, background, allow_upscale, parent))
+            self.approved_crops = (ApprovedCrop(inputs[0], (0, 0, 1600, 960), (1344, 768)),)
+
+        def exec(self):
+            assert window.task is None
+            return next(results)
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(desktop, "CropReviewDialog", Review)
+    assert not window.review_crops.isChecked()
+    window.review_crops.setChecked(True)
+    window.allow_upscale.setChecked(False)
+    manifest = (project.root / "project.json").read_bytes()
+    window.import_images(import_folder)
+    wait_until(qt_app, lambda: window.status.text() == "Crop review cancelled.")
+    assert window.images.count() == 1
+    assert (project.root / "project.json").read_bytes() == manifest
+
+    window.import_images(import_folder)
+    wait_until(qt_app, lambda: window.status.text() == "Imported 1 image.")
+    assert window.images.count() == window.entry_id == 2
+    assert len(reviewed) == 2
+    for inputs, fit, background, allow_upscale, parent in reviewed:
+        assert [source.path for source in inputs] == [path]
+        assert (fit, background, allow_upscale, parent) == ("crop", "#000000", False, window)
+    with Image.open(project.image_path(2)) as saved:
+        assert saved.size == (1344, 768)
+        assert saved.getbbox() and saved.getextrema()[0] == (0, 0)
+    assert project.caption_text(2) == ""
+    assert path.read_bytes() == before
+    assert not window.test_errors
+
+
+def test_cancelling_crop_scan_never_opens_review(window, qt_app, tmp_path, monkeypatch):
+    project, _ = imported_project(tmp_path, 1)
+    source = tmp_path / "source.png"
+    Image.new("RGB", (1024, 1024), "blue").save(source)
+    window.set_project(project)
+    window.review_crops.setChecked(True)
+    monkeypatch.setattr(desktop.file_dialogs, "get_open_file_names", lambda *a, **k: ([str(source)], ""))
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+    scan = project.scan_crop_sources
+
+    def slow_scan(*args, **kwargs):
+        scan_started.set()
+        if not release_scan.wait(5):
+            raise AssertionError("Crop scan cancellation test did not release the scan.")
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(project, "scan_crop_sources", slow_scan)
+    monkeypatch.setattr(desktop, "CropReviewDialog",
+                        lambda *a, **k: pytest.fail("A cancelled scan must not open the crop review."))
+    window.import_images(False)
+    try:
+        wait_until(qt_app, scan_started.is_set)
+        window.cancel_button.click()
+    finally:
+        release_scan.set()
+    wait_until(qt_app, lambda: window.task is None)
+    assert window.images.count() == 1
+    assert window.status.text() == "Crop review cancelled."
     assert not window.test_errors
 
 
@@ -329,6 +421,100 @@ def test_bulk_caption_append_to_noncontiguous_selection(window, qt_app, tmp_path
         "Pending local detail, yoga", "", "yoga", "Other caption",
     ]
     assert window.caption.toPlainText() == "Pending local detail, yoga"
+    assert [window.images.row(item) for item in window.images.selectedItems()] == [0, 2]
+    assert not window.test_errors
+
+
+def test_bulk_caption_clear_targets_only_selected_images(window, qt_app, tmp_path, monkeypatch):
+    project, _ = imported_project(tmp_path, 3)
+    project.save_caption(1, "First caption.")
+    project.save_caption(2, "Keep this caption.")
+    project.save_generated_caption(3, "Partial caption.", "Context full")
+    image_bytes = [project.image_path(entry.id).read_bytes() for entry in project.entries]
+    window.set_project(project)
+
+    def clear_dialog(dialog):
+        operation = dialog.findChild(QComboBox, "captionOperation")
+        scope = dialog.findChild(QComboBox, "captionScope")
+        editor = dialog.findChild(desktop.CaptionEditor)
+        buttons = dialog.findChild(QDialogButtonBox)
+        apply = next(button for button in buttons.buttons()
+                     if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole)
+        scope.setCurrentIndex(scope.findData("all"))
+        operation.setCurrentIndex(operation.findData("clear"))
+        assert scope.currentData() == "selected"
+        assert not scope.isEnabled()
+        assert editor.isHidden()
+        assert apply.isEnabled()
+        if len(window.images.selectedItems()) == 1:
+            assert apply.text() == "Clear 1 caption"
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
+        else:
+            assert apply.text() == "Clear 2 captions"
+            apply.click()
+        return dialog.result()
+
+    monkeypatch.setattr(QDialog, "exec", clear_dialog)
+    window.bulk_caption_button.click()
+    assert window.task is None
+    assert project.caption_text(1) == "First caption."
+    assert project.caption_text(3) == "Partial caption."
+    assert project.entries[2].caption_incomplete_reason == "Context full"
+
+    window.images.item(2).setSelected(True)
+    window.caption.setPlainText("Pending edit to clear.")
+    window.bulk_caption_button.click()
+    wait_until(qt_app, lambda: window.task is None)
+    assert window.entry_id == 1
+    assert window.caption.toPlainText() == ""
+    assert window.save_caption()
+    assert sorted(window.images.row(item) for item in window.images.selectedItems()) == [0, 2]
+    reopened = DatasetProject.open(project.root)
+    assert [reopened.caption_text(entry.id) for entry in reopened.entries] == ["", "Keep this caption.", ""]
+    assert not reopened.incomplete_captions()
+    assert [reopened.image_path(entry.id).read_bytes() for entry in reopened.entries] == image_bytes
+    assert not window.test_errors
+
+
+def test_clear_captions_shortcut_confirms_selection_without_bulk_dialog(window, qt_app, tmp_path, monkeypatch):
+    shortcut = window.clear_captions_button
+    assert not shortcut.isEnabled()
+    project, _ = imported_project(tmp_path, 3)
+    project.save_caption(1, "First caption.")
+    project.save_caption(2, "Keep this caption.")
+    project.save_generated_caption(3, "Partial caption.", "Context full")
+    window.set_project(project)
+    assert shortcut.isEnabled()
+    window.images.clearSelection()
+    assert not shortcut.isEnabled()
+    window.images.item(0).setSelected(True)
+    window.images.item(2).setSelected(True)
+    assert shortcut.isEnabled()
+
+    answers = iter((QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes))
+
+    def confirm(parent, title, text, buttons, default):
+        assert parent is window
+        assert "2" in text
+        assert default == QMessageBox.StandardButton.Cancel
+        return next(answers)
+
+    def unexpected_dialog(_dialog):
+        pytest.fail("The shortcut should not open Bulk caption.")
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QDialog, "exec", unexpected_dialog)
+    shortcut.click()
+    assert window.task is None
+    assert project.caption_text(1) == "First caption."
+    assert project.caption_text(3) == "Partial caption."
+
+    window.caption.setPlainText("Pending edit.")
+    shortcut.click()
+    wait_until(qt_app, lambda: window.task is None)
+    assert window.caption.toPlainText() == ""
+    assert [project.caption_text(i) for i in (1, 2, 3)] == ["", "Keep this caption.", ""]
+    assert not project.incomplete_captions()
     assert [window.images.row(item) for item in window.images.selectedItems()] == [0, 2]
     assert not window.test_errors
 
@@ -468,8 +654,196 @@ def test_opening_empty_project_clears_old_image_and_caption(window, qt_app, tmp_
     assert window.entry_id is None
     assert window.loaded_pixmap.isNull()
     assert not window.caption.toPlainText()
-    assert "Import images" in window.preview.text()
+    assert "Import images" in window.preview.image.text()
+    assert not window.preview.isEnabled()
     assert project.caption_text(1) == "Saved caption."
+
+
+def test_dataset_preview_opens_current_image_at_actual_size_and_closes(window, qt_app, tmp_path):
+    from sdxl_trainer.image_preview import ImageViewer
+
+    def open_viewer():
+        QTest.mouseClick(window.preview, Qt.MouseButton.LeftButton)
+        qt_app.processEvents()
+        return next(dialog for dialog in window.findChildren(ImageViewer) if dialog.isVisible())
+
+    def assert_actual_image(viewer, entry):
+        assert viewer.windowTitle() == f"{entry.image} · {entry.width} × {entry.height}"
+        image = viewer.view.widget()
+        fitted = image.pixmap().deviceIndependentSize()
+        viewport = viewer.view.viewport().size()
+        assert not fitted.isEmpty()
+        assert fitted.width() <= viewport.width() and fitted.height() <= viewport.height()
+        actual_size = next(box for box in viewer.findChildren(QCheckBox)
+                           if box.text() == "Actual size (100%)")
+        assert not actual_size.isChecked()
+        QTest.keyClick(actual_size, Qt.Key.Key_Space)
+        qt_app.processEvents()
+        assert actual_size.isChecked()
+        rendered = image.pixmap().toImage()
+        expected = QImage(str(project.image_path(entry.id))).convertToFormat(rendered.format())
+        assert rendered.size() == expected.size()
+        assert rendered == expected
+        return actual_size
+
+    assert not window.preview.isEnabled()
+    project, _ = imported_project(tmp_path)
+    project.save_caption(1, "Caption for the current image.")
+    window.set_project(project)
+    qt_app.processEvents()
+    assert window.preview.isEnabled()
+    compact_size = window.preview.size()
+    window.images.item(1).setSelected(True)
+
+    viewer = open_viewer()
+    actual_size = assert_actual_image(viewer, project.entries[0])
+    actual_size.setFocus()
+    QTest.keyClick(actual_size, Qt.Key.Key_Escape)
+    qt_app.processEvents()
+    assert not any(dialog.isVisible() for dialog in window.findChildren(ImageViewer))
+    assert window.preview.size() == compact_size
+    assert window.images.currentRow() == 0
+    assert len(window.images.selectedItems()) == 2
+    assert qt_app.focusWidget() is window.caption
+    assert window.caption.textCursor().atEnd()
+
+    window.images.setCurrentRow(1)
+    viewer = open_viewer()
+    assert_actual_image(viewer, project.entries[1])
+    close = viewer.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Close)
+    QTest.mouseClick(close, Qt.MouseButton.LeftButton)
+    qt_app.processEvents()
+    assert not any(dialog.isVisible() for dialog in window.findChildren(ImageViewer))
+    assert window.preview.size() == compact_size
+    assert qt_app.focusWidget() is window.caption
+
+    project.image_path(project.entries[0].id).unlink()
+    window.images.setCurrentRow(0)
+    assert not window.preview.isEnabled()
+    QTest.mouseClick(window.preview, Qt.MouseButton.LeftButton)
+    assert not any(dialog.isVisible() for dialog in window.findChildren(ImageViewer))
+    assert not window.test_errors
+
+
+@pytest.mark.parametrize("exit_on_missing", [True, False], ids=["escape", "close"])
+def test_dataset_preview_selects_last_viewed_image(window, qt_app, tmp_path, exit_on_missing):
+    from sdxl_trainer.image_preview import ImageViewer
+
+    project, _ = imported_project(tmp_path, 4)
+    project.save_caption(4, "Caption for the last viewed image.")
+    window.set_project(project)
+    window.images.setFixedHeight(180)
+    window.images.setCurrentRow(1)
+    window.images.item(0).setSelected(True)
+    window.caption.setPlainText("Keep this draft edit.")
+    project.image_path(project.entries[2].id).unlink()
+    qt_app.processEvents()
+
+    QTest.mouseClick(window.preview, Qt.MouseButton.LeftButton)
+    qt_app.processEvents()
+    viewer = next(dialog for dialog in window.findChildren(ImageViewer) if dialog.isVisible())
+    assert viewer.position_label.text() == "2 / 4"
+    viewer.resize(500, 350)
+    viewer.actual_size.setChecked(True)
+    viewer.actual_size.setFocus()
+    qt_app.processEvents()
+    horizontal = viewer.view.horizontalScrollBar()
+    vertical = viewer.view.verticalScrollBar()
+    assert horizontal.maximum() > 0 and vertical.maximum() > 0
+    QTest.keyClick(viewer.actual_size, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+    QTest.keyClick(viewer.actual_size, Qt.Key.Key_Down)
+    assert horizontal.value() > 0 and vertical.value() > 0
+    assert viewer.position_label.text() == "2 / 4"
+    QTest.keyClick(viewer.actual_size, Qt.Key.Key_Left)
+    assert viewer.position_label.text() == "1 / 4"
+    assert horizontal.value() == vertical.value() == 0
+    assert not viewer.previous_button.isEnabled()
+    QTest.keyClick(viewer.actual_size, Qt.Key.Key_Left)
+    assert viewer.position_label.text() == "1 / 4"
+
+    QTest.mouseClick(viewer.next_button, Qt.MouseButton.LeftButton)
+    assert viewer.position_label.text() == "2 / 4"
+    viewer.view.setFocus()
+    QTest.keyClick(viewer.view, Qt.Key.Key_Right)
+    assert viewer.position_label.text() == "3 / 4"
+    assert "Could not open Img-3.png" in viewer.image.text()
+    QTest.keyClick(viewer.view, Qt.Key.Key_Right)
+    assert viewer.position_label.text() == "4 / 4"
+    assert not viewer.next_button.isEnabled()
+    assert viewer.actual_size.isChecked()
+    entry = project.entries[3]
+    assert viewer.windowTitle() == f"{entry.image} · {entry.width} × {entry.height}"
+    rendered = viewer.image.pixmap().toImage()
+    expected = QImage(str(project.image_path(entry.id))).convertToFormat(rendered.format())
+    assert rendered == expected
+    QTest.keyClick(viewer.view, Qt.Key.Key_Right)
+    assert viewer.position_label.text() == "4 / 4"
+    assert window.images.currentRow() == 1
+    assert window.caption.toPlainText() == "Keep this draft edit."
+
+    if exit_on_missing:
+        QTest.mouseClick(viewer.previous_button, Qt.MouseButton.LeftButton)
+        assert viewer.position_label.text() == "3 / 4"
+        QTest.keyClick(viewer.previous_button, Qt.Key.Key_Escape)
+    else:
+        close = viewer.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Close)
+        QTest.mouseClick(close, Qt.MouseButton.LeftButton)
+
+    qt_app.processEvents()
+    assert not any(dialog.isVisible() for dialog in window.findChildren(ImageViewer))
+    assert window.images.currentRow() == 3
+    selected = window.images.currentItem()
+    assert window.images.selectedItems() == [selected]
+    assert window.images.viewport().rect().intersects(window.images.visualItemRect(selected))
+    assert window.entry_id == entry.id
+    assert window.caption.toPlainText() == "Caption for the last viewed image."
+    assert qt_app.focusWidget() is window.caption
+    cursor = window.caption.textCursor()
+    assert cursor.atEnd() and not cursor.hasSelection()
+    QTest.keyClicks(qt_app.focusWidget(), " More detail.")
+    assert window.caption.toPlainText() == "Caption for the last viewed image. More detail."
+    assert project.caption_text(2) == "Keep this draft edit."
+    assert not window.test_errors
+
+
+def test_caption_settings_spellcheck_both_prompts(window, qt_app, tmp_path, monkeypatch):
+    project = DatasetProject.create(tmp_path / "prompts")
+    window.set_project(project)
+    window.navigation.setCurrentRow(1)
+    monkeypatch.setattr(window.checker, "available", True)
+    monkeypatch.setattr(window.checker, "check", lambda word: word != "mispelled")
+    monkeypatch.setattr(window.checker, "suggest", lambda word: ["misspelled"])
+    monkeypatch.setattr(window.checker, "misspellings", lambda text: (
+        [(text.index("mispelled"), len("mispelled"), "mispelled")] if "mispelled" in text else []
+    ))
+
+    def choose_spelling(menu, _position):
+        suggestions = next(submenu for submenu in menu.findChildren(QMenu)
+                           if submenu.title() == "Spelling suggestions")
+        next(action for action in suggestions.actions() if action.text() == "misspelled").trigger()
+
+    for name in ("system_prompt", "user_prompt"):
+        editor = window.caption_form.controls[name]
+        editor.setPlainText("A mispelled word.")
+        qt_app.processEvents()
+        formats = editor.document().firstBlock().layout().formats()
+        assert [(item.start, item.length, item.format.underlineStyle()) for item in formats] == [
+            (2, len("mispelled"), QTextCharFormat.UnderlineStyle.SpellCheckUnderline),
+        ]
+        cursor = editor.textCursor()
+        cursor.setPosition(4)
+        position = editor.cursorRect(cursor).center()
+        event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, position, editor.viewport().mapToGlobal(position))
+        menu = editor.createStandardContextMenu()
+        monkeypatch.setattr(menu, "exec", lambda position: choose_spelling(menu, position))
+        monkeypatch.setattr(editor, "createStandardContextMenu", lambda: menu)
+        QApplication.sendEvent(editor.viewport(), event)
+        assert editor.toPlainText() == "A misspelled word."
+
+    window.save_caption_settings_button.click()
+    saved = json.loads((project.root / "caption-prompts.json").read_text())
+    assert saved["system_prompt"] == saved["user_prompt"] == "A misspelled word."
+    assert not window.test_errors
 
 
 def test_project_caption_prompts_are_independent_and_reset_individually(window, qt_app, tmp_path):

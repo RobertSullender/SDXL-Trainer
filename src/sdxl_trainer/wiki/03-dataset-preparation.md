@@ -4,7 +4,9 @@
 
 Click **New project** and enter a readable name, such as `Portrait study`. The app creates `~/SDXL-Trainer/projects/Portrait study` by default. The suggested name is `New project`, with a short number only if needed; project names never receive a generated hash. You can change the parent folder under **Models & runtime → Local runtime → Projects folder**.
 
-Use **Open project** to choose an existing project. Import individual files or an entire folder using the app's matching dark file browser. Enable **Include subfolders** for recursive imports.
+Use **Open project** to choose an existing project. Import individual files or an entire folder using the app's matching dark file browser. The file picker opens in icon view with image thumbnails. Changing folders clears the previous file selection. Use the details view when you need file sizes or dates.
+
+The folder picker's **Folder thumbnails** panel lets you scroll through all supported images directly inside the current folder or the highlighted subfolder. Thumbnails load locally as you scroll. Select the folder in the directory list to import it. Enable **Include subfolders** for recursive imports.
 
 Every imported image is copied through a processing pipeline. EXIF orientation is applied. A valid embedded color profile is converted to sRGB before it is removed. Transparency is composited against the chosen fill color. A new RGB PNG is written from pixels alone: EXIF, GPS, text fields, and other source metadata are not carried over.
 
@@ -18,11 +20,27 @@ To remove images from the draft, select one or more entries and choose **Remove 
 
 The closest supported aspect ratio is selected using the distance between aspect ratios on a logarithmic scale. This treats portrait and landscape symmetrically. The buckets have dimensions divisible by 64 and stay near SDXL's native one-megapixel area, from 512×2048 through 1024×1024 to 2048×512.
 
-**Crop to fill** scales the image and center-crops excess pixels. It is the default. **Pad to fit** keeps the entire image and fills the remaining space with your chosen color. There is no AI-generated fill. Upscaling a small image cannot recover missing detail.
+**Crop to fill** scales the image and center-crops excess pixels. It is the default. **Pad to fit** keeps the whole input to the bucket fit, including the entire retained crop if you set one, and fills the remaining space with your chosen color. There is no AI-generated fill. Upscaling a small image cannot recover missing detail.
 
-**Allow upscaling** is checked by default. Clear it before importing files or folders to skip images that need pixel enlargement for the selected fit. After orientation is applied, **Crop to fill** needs enlargement if either dimension is smaller than the bucket. **Pad to fit** needs enlargement if both dimensions are smaller. The import summary reports the skipped count.
+**Allow upscaling** is checked by default. Clear it before importing files or folders to exclude images that need pixel enlargement for the selected fit. Use the oriented image dimensions for automatic imports or the retained crop dimensions in the reviewer. **Crop to fill** needs enlargement if either dimension is smaller than the bucket. **Pad to fit** needs enlargement if both dimensions are smaller. The automatic import summary reports the skipped count.
 
-The preview is the exact processed image used for captioning and training. No later random crop or flip changes its caption meaning. Fit/color changes apply to new imports. To use a different crop for an existing item, create a corrected source and import it into a new draft; this version does not include a manual crop editor.
+Captioning and training use the processed image shown in the draft preview, with its crop and orientation fixed at import. Fit and color changes apply to new imports. To use a different crop for an existing draft item, remove that item and import its original again.
+
+Select an image, then click its preview to open the larger viewer. The preview's border turns purple on hover. Press **Left** or **Right**, or click **Previous** or **Next**, to browse the imported images in draft order. The position indicator shows where you are, and navigation stops at the first and last images. Press **Esc** or click **Close** to select the last image you viewed. The cursor moves to the end of its caption, ready for typing. If the current image could not be opened, the last readable image is selected.
+
+The viewer fits the image to the window when it opens. Select **Actual size** to view it at 100%. Use the scrollbars, **Up** and **Down**, or **Shift+Left** and **Shift+Right** to pan around an image.
+
+## Review crops before import
+
+Enable **Review crops before import** on the **Dataset** page, then choose **Import files…** or **Import folder…**. Leave the checkbox off for automatic imports. In the review window, drag the crop rectangle. The retained area stays in full color and the discarded area is dimmed. Use the **Width** and **Height** arrows for one-pixel adjustments. **Reset crop** restores the whole source image.
+
+The final training preview shows the effect of your crop and the selected **Crop to fill** or **Pad to fit** setting. The app suggests the nearest supported bucket for the cropped shape. Choose another bucket in the dropdown when you want a particular training resolution. The crop can use individual source pixels. The final bucket follows the 64-pixel grid. If **Allow upscaling** is off, the reviewer flags crops that would need enlargement.
+
+- Click **Approve image** after reviewing one image.
+- Ctrl-click or Shift-click a subset with matching dimensions, then click **Apply crop and approve selected** to use the current crop and bucket choice for that subset. **Select matching size** selects the remaining pending images with the current size. Dimensions are measured after orientation, so `1920 × 1080` and `1080 × 1920` are separate groups. For sets with the same dimensions and different watermark positions, select and approve each subset separately.
+- Skip images you want to leave out. Editing an approved image returns it to **Pending**. Once every image is approved or skipped and at least one is approved, click **Import approved images** to add the approved images to the draft. **Cancel** or **Esc** discards the review without adding images.
+
+Crop and bucket choices apply to that import. If an approved source changes before import, review the file again before retrying. Imported images start with blank captions, which you can generate or edit based on the finished crop.
 
 ## Finalizing
 

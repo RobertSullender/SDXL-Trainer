@@ -8,9 +8,11 @@ On the **Dataset** page, Ctrl-click to select individual images or Shift-click t
 
 **New project** turns on **Caption settings → Trim generated captions to 77 tokens**. It shortens each overlong result from either generation action before saving it. It checks both tokenizers from the local SDXL base model selected in **Training → Files**. The limit includes the start and end tokens. Review any incomplete-caption warnings after generation. Uncheck it to generate longer captions for windowed training.
 
-The editor saves changes automatically. The offline English spell checker underlines words it does not recognize. Right-click to choose a suggestion. Names, tags, and trigger words may be flagged even when intentional; spelling never automatically changes your text. If the dictionary is unavailable, the UI reports that state.
+The editor saves changes automatically. The offline English spell checker underlines unfamiliar words in draft captions and in the **System prompt** and **User prompt** fields in **Caption settings**. Right-click an underlined word to choose a suggestion. Names, tags, and trigger words may be flagged even when intentional. If the dictionary is unavailable, the UI reports that state.
 
 ## Edit selected captions or the whole draft
+
+Use **Clear selected captions…** beside **Caption selected** to clear the highlighted images' captions. The confirmation shows how many images are selected.
 
 Open **Bulk caption…** on the **Dataset** page and choose **Selected images** or **All draft images**. The Apply button shows how many images the action targets.
 
@@ -18,6 +20,7 @@ Open **Bulk caption…** on the **Dataset** page and choose **Selected images** 
 - **Prepend to captions** and **Append to captions** add your text before or after the caption, separated by a comma. Empty captions receive the text on its own.
 - **Fill empty captions** applies your text only to blank captions, including captions containing only whitespace.
 - **Trim to 77 tokens** keeps the opening text of captions that exceed one CLIP window. It prefers a nearby comma or a whole-word ending and checks both tokenizers, including the start and end tokens. Use the SDXL base model you plan to train. Review trimmed captions before finalizing, especially when a trigger word or important detail is near the end.
+- **Clear selected captions** empties the captions and clears any incomplete-caption warnings for the highlighted draft images. Confirm using the **Clear** button, which shows the number of selected captions. To regenerate those captions, use **Caption selected** or **Caption all empty**.
 
 Use **Trim to 77…** next to **Bulk caption…** to open the dialog directly in trim mode. With one image selected, the shortcut defaults to that image.
 

@@ -27,7 +27,12 @@ QPushButton:hover, QToolButton:hover { background: #34324f; border-color: #8871c
 QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: #454065; }
 QPushButton:disabled, QToolButton:disabled { color: #686b80; border-color: #242637; }
 QPushButton#primary { background: #7353cf; border-color: #997ae8; color: white; font-weight: 600; }
+QPushButton#primary:disabled { background: #242637; border-color: #383b54; color: #686b80; }
 QPushButton:default { border-color: #997ae8; }
+QPushButton#datasetImagePreview { background: #090a10; border: 2px solid transparent; border-radius: 10px; padding: 0; }
+QPushButton#datasetImagePreview:enabled:hover, QPushButton#datasetImagePreview:enabled:focus { border-color: #b69aff; }
+QLabel#datasetPreviewImage { background: transparent; color: #9297b1; }
+QScrollArea#datasetImageViewer, QLabel#datasetViewerImage { background: #090a10; }
 QLineEdit, QPlainTextEdit, QTextBrowser, QSpinBox, QDoubleSpinBox, QComboBox {
  background: #191b28; border: 1px solid #34374e; border-radius: 6px; padding: 7px; selection-background-color: #5c4c97; }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border-color: #9b7aec; }

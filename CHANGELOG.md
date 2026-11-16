@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.1.43
+
+- Load folder preview thumbnails as you scroll through all supported images in the folder.
+- Fix clipped file thumbnails and missing labels after changing folders. Clear the previous file selection when navigating.
+
+## 0.1.42
+
+- Show image thumbnails in the file picker's icon view and preview the current or highlighted folder's images in the folder picker.
+
+## 0.1.41
+
+- Pressing **Esc** or clicking **Close** in the enlarged Dataset viewer places the cursor at the end of the last viewed image's caption.
+
+## 0.1.40
+
+- Closing the enlarged Dataset viewer with **Esc** or **Close** selects the last image you viewed and opens its caption for editing.
+
+## 0.1.39
+
+- Browse draft images in the enlarged Dataset viewer with the Left and Right arrow keys or **Previous** and **Next**. The viewer shows your position and preserves the Dataset selection when closed.
+
+## 0.1.38
+
+- Add optional crop and bucket review before importing files or folders. Preview the final training pixels, override the suggested SDXL bucket, and approve individual crops or reuse a crop across selected images of matching dimensions.
+
+## 0.1.37
+
+- Add **Clear selected captions…** beside **Caption selected** on the Dataset page. The same operation is available in **Bulk caption…**.
+- Add offline spelling suggestions to the system and user prompts in **Caption settings**.
+
+## 0.1.36
+
+- Add **Clear selected captions** to **Bulk caption…**. Clear draft caption text and incomplete-caption warnings from the highlighted images so they can be captioned again.
+
+## 0.1.35
+
+- Click the Dataset image preview to open a larger viewer. A purple border highlights the preview on hover. The viewer fits the image to the window and offers an actual-size view for inspecting details.
+
 ## 0.1.34
 
 - Show the training method and latest completed checkpoint step in each **Saved runs** entry.

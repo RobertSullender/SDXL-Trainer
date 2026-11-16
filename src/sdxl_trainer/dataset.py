@@ -12,11 +12,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import unicodedata
 from typing import Any, Callable, Iterable
 
-from PIL import Image, ImageCms, ImageColor, ImageOps
+from PIL import ExifTags, Image, ImageCms, ImageColor, ImageOps
 
 from .tokens import TokenCounter
 
@@ -102,61 +103,219 @@ def _verify_training_image(path: Path, width: int, height: int) -> None:
             raise ValueError("Training image is not a supported SDXL bucket.")
 
 
-class _UpscalingRequired(Exception):
+class UpscalingRequired(Exception):
     """The selected fit would enlarge the image to its bucket."""
 
 
-def _prepare_image(source: Path, destination: Path, fit: str, background: str,
-                   *, allow_upscale: bool = True) -> dict[str, Any]:
+@dataclass(frozen=True)
+class CropSource:
+    path: Path
+    width: int
+    height: int
+    identity: tuple[int, ...]
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.width, self.height
+
+
+@dataclass(frozen=True)
+class ApprovedCrop:
+    source: CropSource
+    box: tuple[int, int, int, int]
+    bucket: tuple[int, int] | None = None
+
+
+def _source_identity(file_stat: os.stat_result) -> tuple[int, ...]:
+    return (file_stat.st_dev, file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns, file_stat.st_ctime_ns)
+
+
+def _source_changed(path: Path) -> ValueError:
+    return ValueError(f"Source changed or disappeared after crop review: {path}. Review the import again.")
+
+
+def _assert_crop_source_current(source: CropSource) -> None:
+    try:
+        current = source.path.lstat()
+    except OSError as exc:
+        raise _source_changed(source.path) from exc
+    if not stat.S_ISREG(current.st_mode) or _source_identity(current) != source.identity:
+        raise _source_changed(source.path)
+
+
+def _inspect_crop_source(path: Path) -> CropSource:
+    try:
+        before = path.stat()
+    except OSError as exc:
+        raise ValueError(f"Could not access source image {path}: {exc}") from exc
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"Expected a regular image file: {path}")
+    try:
+        with Image.open(path) as opened:
+            _check_single_image(opened, path)
+            if opened.format == "TIFF":
+                # TIFF readers apply orientation at different stages across Pillow versions.
+                opened.load()
+            orientation = opened.getexif().get(ExifTags.Base.Orientation, 1)
+            width, height = opened.size
+            if orientation in (5, 6, 7, 8):
+                width, height = height, width
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Could not review source image {path}: {exc}") from exc
+    source = CropSource(path, width, height, _source_identity(before))
+    _assert_crop_source_current(source)
+    return source
+
+
+def _background_color(background: str) -> tuple[int, int, int]:
     color = ImageColor.getrgb(background)
     if len(color) != 3:
         raise ValueError("Background must be an opaque RGB color.")
-    with Image.open(source) as opened:
-        if getattr(opened, "n_frames", 1) != 1:
-            raise ValueError(f"Animated/multi-page input is not supported: {source.name}")
-        opened.load()
-        profile = opened.info.get("icc_profile")
-        oriented = ImageOps.exif_transpose(opened)
-        original_size = [oriented.width, oriented.height]
-        alpha = oriented.getchannel("A") if "A" in oriented.getbands() else None
-        if oriented.mode == "P" and "transparency" in oriented.info:
-            alpha = oriented.convert("RGBA").getchannel("A")
-        if profile:
-            try:
-                color_image = oriented.convert("RGB") if oriented.mode in {"RGBA", "P"} else oriented
-                rgb = ImageCms.profileToProfile(color_image, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
-                                                ImageCms.createProfile("sRGB"), outputMode="RGB")
-            except (ImageCms.PyCMSError, OSError, ValueError) as exc:
-                raise ValueError(f"Cannot safely convert embedded color profile in {source.name}: {exc}") from exc
+    return color
+
+
+def _check_single_image(opened: Image.Image, source: Path) -> None:
+    if getattr(opened, "n_frames", 1) != 1:
+        raise ValueError(f"Animated/multi-page input is not supported: {source.name}")
+
+
+def _decode_source_image(opened: Image.Image, source: Path, color: tuple[int, int, int]) -> Image.Image:
+    _check_single_image(opened, source)
+    opened.load()
+    profile = opened.info.get("icc_profile")
+    oriented = ImageOps.exif_transpose(opened)
+    alpha = oriented.getchannel("A") if "A" in oriented.getbands() else None
+    if oriented.mode == "P" and "transparency" in oriented.info:
+        alpha = oriented.convert("RGBA").getchannel("A")
+    if profile:
+        try:
+            color_image = oriented.convert("RGB") if oriented.mode in {"RGBA", "P"} else oriented
+            rgb = ImageCms.profileToProfile(color_image, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                                            ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except (ImageCms.PyCMSError, OSError, ValueError) as exc:
+            raise ValueError(f"Cannot safely convert embedded color profile in {source.name}: {exc}") from exc
+    else:
+        rgb = oriented.convert("RGB")
+    if alpha is not None:
+        canvas = Image.new("RGB", rgb.size, color)
+        canvas.paste(rgb, mask=alpha)
+        rgb = canvas
+    return rgb
+
+
+def _decode_crop_source(source: CropSource, color: tuple[int, int, int]) -> Image.Image:
+    _assert_crop_source_current(source)
+    try:
+        stream = source.path.open("rb")
+    except OSError as exc:
+        raise _source_changed(source.path) from exc
+    with stream:
+        if _source_identity(os.fstat(stream.fileno())) != source.identity:
+            raise _source_changed(source.path)
+        try:
+            with Image.open(stream) as opened:
+                rgb = _decode_source_image(opened, source.path, color)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            _assert_crop_source_current(source)
+            raise ValueError(f"Could not decode source image {source.path}: {exc}") from exc
+    _assert_crop_source_current(source)
+    if rgb.size != source.size:
+        raise _source_changed(source.path)
+    return rgb
+
+
+def load_crop_preview(source: CropSource, background: str) -> Image.Image:
+    """Load sRGB pixels in the same orientation and colors used during import."""
+    return _decode_crop_source(source, _background_color(background))
+
+
+def _bucket_fit(size: tuple[int, int], fit: str,
+                bucket: tuple[int, int] | None) -> tuple[tuple[int, int], float]:
+    if fit not in {"crop", "pad"}:
+        raise ValueError("Fit must be 'crop' or 'pad'.")
+    if bucket is not None and (bucket not in BUCKETS or any(type(value) is not int for value in bucket)):
+        raise ValueError("Select a supported SDXL resolution bucket.")
+    width, height = size
+    if width <= 0 or height <= 0:
+        raise ValueError("Image dimensions must be positive.")
+    target = nearest_bucket(width, height) if bucket is None else bucket
+    scale = (max if fit == "crop" else min)(target[0] / width, target[1] / height)
+    return target, scale
+
+
+def crop_requires_upscaling(size: tuple[int, int], fit: str, bucket: tuple[int, int] | None = None) -> bool:
+    return _bucket_fit(size, fit, bucket)[1] > 1
+
+
+def _validate_crop_box(size: tuple[int, int], box: tuple[int, int, int, int]) -> None:
+    if len(box) != 4 or any(type(value) is not int for value in box):
+        raise ValueError("Crop coordinates must be whole pixels.")
+    left, top, right, bottom = box
+    if not (0 <= left < right <= size[0] and 0 <= top < bottom <= size[1]):
+        raise ValueError("Crop must be inside the oriented source image.")
+
+
+def _apply_source_crop(rgb: Image.Image, box: tuple[int, int, int, int]) -> Image.Image:
+    _validate_crop_box(rgb.size, box)
+    return rgb if box == (0, 0, *rgb.size) else rgb.crop(box)
+
+
+def _fit_to_bucket(rgb: Image.Image, fit: str, color: tuple[int, int, int], *,
+                   bucket: tuple[int, int] | None, allow_upscale: bool,
+                   manual_crop: bool) -> tuple[Image.Image, list[int]]:
+    target, scale = _bucket_fit(rgb.size, fit, bucket)
+    if not allow_upscale and scale > 1:
+        raise UpscalingRequired
+    if fit == "crop":
+        size = (max(target[0], round(rgb.width * scale)), max(target[1], round(rgb.height * scale)))
+        left, top = (size[0] - target[0]) // 2, (size[1] - target[1]) // 2
+        right, bottom = left + target[0], top + target[1]
+        if manual_crop and size[0] * size[1] > 4 * target[0] * target[1]:
+            # A narrow strip or a far-off bucket can make the resized image
+            # enormous. Resample just the retained center in source coordinates.
+            x_scale, y_scale = rgb.width / size[0], rgb.height / size[1]
+            box = (left * x_scale, top * y_scale, right * x_scale, bottom * y_scale)
+            processed = rgb.resize(target, Image.Resampling.LANCZOS, box=box)
         else:
-            rgb = oriented.convert("RGB")
-        if alpha is not None:
-            canvas = Image.new("RGB", rgb.size, color)
-            canvas.paste(rgb, mask=alpha)
-            rgb = canvas
-        target = nearest_bucket(*rgb.size)
-        if fit not in {"crop", "pad"}:
-            raise ValueError("Fit must be 'crop' or 'pad'.")
-        scale = (max if fit == "crop" else min)(target[0] / rgb.width, target[1] / rgb.height)
-        if not allow_upscale and scale > 1:
-            raise _UpscalingRequired
-        if fit == "crop":
-            size = (max(target[0], round(rgb.width * scale)), max(target[1], round(rgb.height * scale)))
             resized = rgb.resize(size, Image.Resampling.LANCZOS)
-            left, top = (size[0] - target[0]) // 2, (size[1] - target[1]) // 2
-            processed = resized.crop((left, top, left + target[0], top + target[1]))
-        else:
-            size = (max(1, min(target[0], round(rgb.width * scale))),
-                    max(1, min(target[1], round(rgb.height * scale))))
-            resized = rgb.resize(size, Image.Resampling.LANCZOS)
-            processed = Image.new("RGB", target, color)
-            processed.paste(resized, ((target[0] - size[0]) // 2, (target[1] - size[1]) // 2))
-            top, left = 0, 0
-        # A fresh pixel-only image prevents EXIF, text, ICC, GPS and other metadata leakage.
-        clean = Image.frombytes("RGB", processed.size, processed.tobytes())
-        clean.save(destination, "PNG", compress_level=6)
-        return {"width": target[0], "height": target[1], "original_size": original_size,
-                "crop_top_left": [top, left], "fit": fit, "background": background}
+            processed = resized.crop((left, top, right, bottom))
+        return processed, [top, left]
+    size = (max(1, min(target[0], round(rgb.width * scale))),
+            max(1, min(target[1], round(rgb.height * scale))))
+    resized = rgb.resize(size, Image.Resampling.LANCZOS)
+    processed = Image.new("RGB", target, color)
+    processed.paste(resized, ((target[0] - size[0]) // 2, (target[1] - size[1]) // 2))
+    return processed, [0, 0]
+
+
+def crop_training_preview(rgb: Image.Image, box: tuple[int, int, int, int], fit: str,
+                          background: str, *, bucket: tuple[int, int] | None = None,
+                          allow_upscale: bool = True) -> Image.Image:
+    """Render the exact trainable pixels for the selected crop and bucket."""
+    cropped = _apply_source_crop(rgb, box)
+    return _fit_to_bucket(cropped, fit, _background_color(background), bucket=bucket,
+                          allow_upscale=allow_upscale, manual_crop=True)[0]
+
+
+def _prepare_image(source: Path, destination: Path, fit: str, background: str,
+                   *, allow_upscale: bool = True, approved_crop: ApprovedCrop | None = None) -> dict[str, Any]:
+    color = _background_color(background)
+    if approved_crop is None:
+        with Image.open(source) as opened:
+            rgb = _decode_source_image(opened, source, color)
+        bucket = None
+    else:
+        rgb = _apply_source_crop(_decode_crop_source(approved_crop.source, color), approved_crop.box)
+        bucket = approved_crop.bucket
+    # The intentional crop becomes the input to SDXL's bucket-size conditioning.
+    original_size = list(rgb.size)
+    processed, crop_top_left = _fit_to_bucket(rgb, fit, color, bucket=bucket, allow_upscale=allow_upscale,
+                                             manual_crop=approved_crop is not None)
+    # A fresh pixel-only image prevents EXIF, text, ICC, GPS and other metadata leakage.
+    clean = Image.frombytes("RGB", processed.size, processed.tobytes())
+    clean.save(destination, "PNG", compress_level=6)
+    return {"width": clean.width, "height": clean.height, "original_size": original_size,
+            "crop_top_left": crop_top_left, "fit": fit, "background": background}
 
 
 @dataclass
@@ -231,12 +390,7 @@ class DatasetProject:
                                                "next_image_id": self.next_image_id,
                                                "entries": [asdict(entry) for entry in self.entries]})
 
-    def import_images(self, paths: Iterable[str | Path], fit: str = "crop", background: str = "#000000",
-                      recursive: bool = False, *, allow_upscale: bool = True,
-                      on_skip: Callable[[Path], None] | None = None) -> list[DatasetEntry]:
-        if fit not in {"crop", "pad"}:
-            raise ValueError("Fit must be 'crop' or 'pad'.")
-        self._validate_entries()
+    def _import_source_files(self, paths: Iterable[str | Path], recursive: bool) -> list[Path]:
         files: list[Path] = []
         for value in paths:
             path = Path(value).expanduser().resolve(strict=True)
@@ -254,6 +408,50 @@ class DatasetProject:
         files = list(dict.fromkeys(files))
         if not files:
             raise ValueError("No supported image files were selected.")
+        return files
+
+    def scan_crop_sources(self, paths: Iterable[str | Path], recursive: bool = False, *,
+                          on_source: Callable[[int, int], None] | None = None) -> list[CropSource]:
+        """Discover sources in normal import order and record their oriented sizes."""
+        files = self._import_source_files(paths, recursive)
+        sources = []
+        for index, path in enumerate(files, 1):
+            if on_source is not None:
+                on_source(index, len(files))
+            sources.append(_inspect_crop_source(path))
+        return sources
+
+    def import_images(self, paths: Iterable[str | Path], fit: str = "crop", background: str = "#000000",
+                      recursive: bool = False, *, allow_upscale: bool = True,
+                      on_skip: Callable[[Path], None] | None = None) -> list[DatasetEntry]:
+        files = self._import_source_files(paths, recursive)
+        return self._import_prepared_sources({path: None for path in files}, fit, background,
+                                             allow_upscale=allow_upscale, on_skip=on_skip)
+
+    def import_approved_crops(self, crops: Iterable[ApprovedCrop], fit: str = "crop", background: str = "#000000",
+                              *, allow_upscale: bool = True,
+                              on_skip: Callable[[Path], None] | None = None) -> list[DatasetEntry]:
+        """Import only the supplied decisions, with whole-batch rollback on changed sources."""
+        files = {}
+        for crop in crops:
+            source = crop.source
+            _assert_crop_source_current(source)
+            path = source.path.resolve()
+            if self.root in path.parents or path == self.root:
+                raise ValueError("Import original files from outside the working project.")
+            if path in files:
+                raise ValueError(f"More than one crop was approved for {path}.")
+            _validate_crop_box(source.size, crop.box)
+            files[path] = crop
+        if not files:
+            return []
+        return self._import_prepared_sources(files, fit, background, allow_upscale=allow_upscale, on_skip=on_skip)
+
+    def _import_prepared_sources(self, files: dict[Path, ApprovedCrop | None], fit: str, background: str, *,
+                                 allow_upscale: bool, on_skip: Callable[[Path], None] | None) -> list[DatasetEntry]:
+        if fit not in {"crop", "pad"}:
+            raise ValueError("Fit must be 'crop' or 'pad'.")
+        self._validate_entries()
         numbers = [entry.id for entry in self.entries]
         numbers.extend(int(match.group(1)) for p in self.image_dir.iterdir()
                        if (match := _NAME.fullmatch(p.name)))
@@ -264,14 +462,15 @@ class DatasetProject:
         previous_next_id = self.next_image_id
         with tempfile.TemporaryDirectory(prefix=".import-", dir=self.root) as temporary:
             stage = Path(temporary)
-            for source in files:
+            for source, approved_crop in files.items():
                 entry_id = next_id + len(imported)
                 image, caption = f"Img-{entry_id}.png", f"Img-{entry_id}.txt"
                 if (self.image_dir / image).exists() or (self.image_dir / caption).exists():
                     raise ValueError("Image numbering collision; nothing was replaced.")
                 try:
-                    metadata = _prepare_image(source, stage / image, fit, background, allow_upscale=allow_upscale)
-                except _UpscalingRequired:
+                    metadata = _prepare_image(source, stage / image, fit, background, allow_upscale=allow_upscale,
+                                              approved_crop=approved_crop)
+                except UpscalingRequired:
                     if on_skip is not None:
                         on_skip(source)
                     continue
@@ -280,6 +479,10 @@ class DatasetProject:
                                              source=str(source), image_sha256=sha256(stage / image), **metadata))
             if not imported:
                 return []
+            for entry in imported:
+                approved_crop = files[Path(entry.source)]
+                if approved_crop is not None:
+                    _assert_crop_source_current(approved_crop.source)
             try:
                 for entry in imported:
                     for name in (entry.image, entry.caption):
@@ -371,6 +574,10 @@ class DatasetProject:
             return text, ""
 
         return self._edit_captions(edit, image_ids)
+
+    def clear_captions(self, image_ids: Iterable[int]) -> int:
+        """Empty the selected draft caption files and clear their incomplete flags."""
+        return self._edit_captions(lambda entry, current: ("", ""), image_ids)
 
     def truncate_captions(self, counter: TokenCounter, *, image_ids: Iterable[int] | None = None) -> int:
         """Trim oversized draft captions to one CLIP window."""

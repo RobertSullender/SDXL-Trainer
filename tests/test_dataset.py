@@ -5,7 +5,9 @@ from PIL import Image, PngImagePlugin, UnidentifiedImageError
 import pytest
 
 from sdxl_trainer.dataset import (
-    BUCKETS, DatasetProject, load_training_dataset, nearest_bucket, sha256, verify_finalized, validate_project_name,
+    BUCKETS, ApprovedCrop, DatasetProject, UpscalingRequired, crop_requires_upscaling,
+    crop_training_preview, load_crop_preview, load_training_dataset, nearest_bucket, sha256,
+    validate_project_name, verify_finalized,
 )
 from sdxl_trainer.tokens import TokenCounter
 
@@ -77,6 +79,114 @@ def test_exif_orientation_applied_before_bucket_choice(tmp_path):
     assert entry.width < entry.height
     with Image.open(project.image_path(1)) as prepared:
         assert not prepared.getexif()
+
+
+@pytest.mark.parametrize("extension", ["jpg", "png", "tiff", "webp"])
+def test_crop_source_scan_matches_oriented_image(tmp_path, extension):
+    landscape = source_image(tmp_path, "a-landscape.png", size=(1920, 1080))
+    rotated = tmp_path / f"b-portrait.{extension}"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (1920, 1080), "red").save(rotated, exif=exif)
+    project = DatasetProject.create(tmp_path / "draft")
+
+    sources = project.scan_crop_sources([tmp_path, rotated], recursive=True)
+    assert [source.path for source in sources] == [landscape, rotated]
+    assert [source.size for source in sources] == [(1920, 1080), (1080, 1920)]
+    assert [load_crop_preview(source, "#000000").size for source in sources] == [
+        source.size for source in sources
+    ]
+    assert not project.entries
+
+
+@pytest.mark.parametrize(("fit", "bucket"), [("crop", None), ("pad", (1024, 1024))])
+def test_approved_crop_matches_preview_and_finalizes(tmp_path, counter, fit, bucket):
+    path = source_image(tmp_path, size=(1920, 1080), color="blue")
+    image = Image.new("RGB", (1920, 1080), "blue")
+    image.paste((255, 0, 0), (0, 960, 1920, 1080))
+    image.save(path)
+    original_png = path.read_bytes()
+    project = DatasetProject.create(tmp_path / "draft")
+    source, = project.scan_crop_sources([path])
+    box = (0, 0, 1920, 960)
+    background = "#334455"
+    preview = crop_training_preview(load_crop_preview(source, background), box, fit, background,
+                                    bucket=bucket, allow_upscale=False)
+
+    entry, = project.import_approved_crops([ApprovedCrop(source, box, bucket)], fit, background,
+                                           allow_upscale=False)
+    assert preview.size == (bucket if bucket is not None else (1472, 704))
+    assert entry.original_size == [1920, 960]
+    assert entry.crop_top_left == ([16, 0] if fit == "crop" else [0, 0])
+    assert project.caption_text(1) == ""
+    with Image.open(project.image_path(1)) as prepared:
+        assert prepared.info == {}
+        assert prepared.tobytes() == preview.tobytes()
+    assert preview.getpixel((preview.width // 2, preview.height // 2)) == (0, 0, 255)
+    assert preview.getpixel((0, 0)) == ((0, 0, 255) if fit == "crop" else (51, 68, 85))
+    assert path.read_bytes() == original_png
+
+    project.save_caption(1, "Blue field.")
+    finalized, = project.finalize_buckets_in_project(counter)
+    manifest = verify_finalized(finalized)
+    assert manifest["entries"][0]["original_size"] == [1920, 960]
+    assert sha256(finalized / entry.image) == entry.image_sha256
+
+
+def test_thin_manual_crop_bounds_resize_and_obeys_upscale_policy(tmp_path, monkeypatch):
+    path = source_image(tmp_path, size=(10000, 2), color="blue")
+    project = DatasetProject.create(tmp_path / "draft")
+    source, = project.scan_crop_sources([path])
+    box = (0, 0, 10000, 1)
+    original_resize = Image.Image.resize
+
+    def bounded_resize(self, size, *args, **kwargs):
+        assert size == (2048, 512)
+        return original_resize(self, size, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "resize", bounded_resize)
+    rgb = load_crop_preview(source, "#000000")
+    assert crop_requires_upscaling((10000, 1), "crop")
+    with pytest.raises(UpscalingRequired):
+        crop_training_preview(rgb, box, "crop", "#000000", allow_upscale=False)
+    skipped = []
+    crop = ApprovedCrop(source, box)
+    assert project.import_approved_crops([crop], allow_upscale=False, on_skip=skipped.append) == []
+    assert skipped == [path]
+    assert project.next_image_id == 1
+
+    preview = crop_training_preview(rgb, box, "crop", "#000000")
+    entry, = project.import_approved_crops([crop])
+    assert entry.id == 1
+    with Image.open(project.image_path(1)) as prepared:
+        assert prepared.tobytes() == preview.tobytes()
+
+
+def test_changed_approved_crop_stops_batch_before_publication(tmp_path, monkeypatch):
+    from sdxl_trainer import dataset
+
+    first = source_image(tmp_path, "first.png")
+    second = source_image(tmp_path, "second.png")
+    project = DatasetProject.create(tmp_path / "draft")
+    sources = project.scan_crop_sources([first, second])
+    approved = [ApprovedCrop(source, (0, 0, *source.size)) for source in sources]
+    before = (project.root / "project.json").read_bytes()
+    real_prepare = dataset._prepare_image
+
+    def replace_first_after_rendering_second(source, *args, **kwargs):
+        result = real_prepare(source, *args, **kwargs)
+        if source == second:
+            replacement = source_image(tmp_path, "replacement.png", color="blue")
+            replacement.replace(first)
+        return result
+
+    monkeypatch.setattr(dataset, "_prepare_image", replace_first_after_rendering_second)
+    with pytest.raises(ValueError, match="Source changed.*first.png"):
+        project.import_approved_crops(approved)
+    assert project.entries == []
+    assert project.next_image_id == 1
+    assert list(project.image_dir.iterdir()) == []
+    assert (project.root / "project.json").read_bytes() == before
 
 
 def test_bad_import_batch_rolls_back_every_file(tmp_path):

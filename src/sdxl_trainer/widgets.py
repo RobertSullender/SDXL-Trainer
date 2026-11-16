@@ -109,7 +109,7 @@ class CompactDoubleSpinBox(QDoubleSpinBox):
 class ConfigForm(QWidget):
     """Every public backend dataclass field gets an editable, typed control."""
 
-    def __init__(self, config, names=None, parent=None):
+    def __init__(self, config, names=None, parent=None, *, spell_checker=None):
         super().__init__(parent)
         self.controls = {}
         layout = QFormLayout(self)
@@ -149,7 +149,8 @@ class ConfigForm(QWidget):
                 widget.setSingleStep(0.00001 if "lr" in name or "rate" in name else 0.05)
                 widget.setValue(value)
             elif name in {"system_prompt", "user_prompt"}:
-                widget = QPlainTextEdit(str(value))
+                widget = SpellCheckedEditor(spell_checker) if spell_checker is not None else QPlainTextEdit()
+                widget.setPlainText(str(value))
                 widget.setMinimumHeight(110)
                 widget.setMaximumHeight(170)
                 # A blank editor still shows what its project-local reset uses.
@@ -226,13 +227,11 @@ class SpellHighlighter(QSyntaxHighlighter):
             self.setFormat(qt_start, qt_length, self.mark)
 
 
-class CaptionEditor(QPlainTextEdit):
+class SpellCheckedEditor(QPlainTextEdit):
     def __init__(self, checker, parent=None):
         super().__init__(parent)
         self.checker = checker
         self.highlighter = SpellHighlighter(self.document(), checker)
-        self.setPlaceholderText("Caption the processed image. Edits are saved automatically.")
-        self.setMinimumHeight(130)
 
     def contextMenuEvent(self, event):
         menu = self.createStandardContextMenu()
@@ -248,3 +247,10 @@ class CaptionEditor(QPlainTextEdit):
             if not suggestions:
                 spelling.addAction("No suggestions").setEnabled(False)
         menu.exec(event.globalPos())
+
+
+class CaptionEditor(SpellCheckedEditor):
+    def __init__(self, checker, parent=None):
+        super().__init__(checker, parent)
+        self.setPlaceholderText("Caption the processed image. Edits are saved automatically.")
+        self.setMinimumHeight(130)
