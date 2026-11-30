@@ -16,21 +16,25 @@ Select an image and click **Description** or **Tags** to edit that section. You 
 
 In **Generate:Description/Tags**, **Gen-Description** replaces Description, **Gen-Tags** replaces Tags, and **Gen-Both** requests each in turn. The pair is saved together when both requests succeed. Each request uses its own project prompt and the processed PNG. A failed or cancelled second request preserves that image's previous pair.
 
-**Gen-Append** adds generated words to the visible section of each selected, unlocked image. It preserves the existing wording and appends as many whole words as fit, separated from the old text by a comma and space. An empty field receives the generated text directly. If no addition fits, the field keeps its current wording.
+**Gen-Append** adds generated words to the visible section of each selected, unlocked image. A comma and space separate the existing wording from the full addition. An empty field receives the generated text directly.
 
 **Refine Description** or **Refine Tags** revises existing wording in the visible section using the finished crop. **Fill empty sections** generates whichever fields are missing across the entire unlocked draft. Under **Caption settings → Prompt preset**, choose Description or Tags to edit the corresponding generation and Refine prompts for that project.
 
-Choose **Manual:Description/Tags** to edit several captions directly on the Dataset page. Select the Description or Tags tab, pick **Set caption**, **Prepend**, **Append**, **Fill empty** or **Clear**, then choose **Selected images** or **All draft images**. Enter the text to apply if the operation needs it, then click the button showing the action, section and image count. The operation skips locked images and applies only to the visible section.
+## Manual edits and suggestions
 
-After reviewing both fields, select **Lock Editing**. Each field needs some text. A few words are enough. Unlock the pair to make further edits.
+Click the main Description or Tags field to edit the current image. Suggestions come from saved tags, sentences and clauses in this project. For example, type “soft l” to reuse “Soft lighting” from another image. The main editors and the Manual bulk field share these suggestions. Use the arrow keys to choose a suggestion and **Tab** to insert it. Press **Esc** to dismiss the list. Accepted wording stays editable.
 
-## Why 77 tokens?
+To edit several images, Ctrl-click or Shift-click them in the draft and switch to **Manual:Description/Tags**. Choose the Description or Tags tab. The lower text box applies to that section of the selected, unlocked images. **Append** is the default. **Prepend** inserts at the beginning. **Fill empty** writes only to blank fields. **Clear** asks for confirmation every time. The Apply button shows the action, section and eligible count. After a successful application, the lower text box clears.
 
-A native SDXL text window holds 75 content tokens and two model markers (beginning and end). Each body must fit both CLIP-L and CLIP-G. The section headings are file structure and use no training tokens. With the local Diffusers tokenizer pair ready, the editors show exact counts. They guard typing at the limit and shorten long pastes, imported bodies and generated text automatically. Prompt instructions sent to Qwen have their own context budget.
+## Editing beyond 77 tokens
 
-For imported TXT files, copy the exact heading lines from the example above, including the asterisks. Both headings are required even if one body is still empty. Wait for the CLIP counts before importing. A missing tokenizer pair or unusable TXT leaves both fields blank. You can still prepare the images.
+The counter shows the current section’s exact length on CLIP-L and CLIP-G. It turns red when either count exceeds 77. You can keep typing, pasting, deleting, switching images and saving the draft while over the limit. Imported and generated text also retain their full wording.
 
-Automatic shortening to 77 tokens needs no confirmation. A warning that Qwen stopped before finishing has a different cause. Check the image and edit or regenerate the affected section before finalizing. **Gen-Append** keeps existing unfinished-generation warnings.
+When both fields contain text, choose **Lock Editing** to protect the pair. A pair that fits locks immediately. If either section is too long, approve shortening to keep the fitting prefix and lock the pair, or cancel to keep editing the full text. Only overlong sections are shortened. The limit for each training section is 75 content tokens plus the beginning and end markers. Headings do not count. Finalization checks both fields and requires them to fit, whether locked or unlocked.
+
+For a paired TXT import, use the exact heading lines in the example above, including the asterisks. Select a local SDXL model to import the text with its tokenizers. A missing or malformed TXT, or importing without a model selected, leaves the draft fields blank.
+
+If Qwen stops before finishing a response, review the available wording and edit or regenerate the affected section before finalizing. **Gen-Append** preserves existing unfinished-generation warnings.
 
 ## Choose sections for training
 

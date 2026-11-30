@@ -1,9 +1,10 @@
 """Non-destructive image preparation and sealed, verifiable dataset snapshots."""
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import io
 import json
@@ -21,7 +22,7 @@ from PIL import ExifTags, Image, ImageCms, ImageColor, ImageOps
 
 from .tokens import TokenCounter
 from .caption_policy import (
-    LABELS, POLICY_VERSION, CaptionDocument, caption_format, check_caption_body, has_section_headers, parse_caption,
+    LABELS, POLICY_VERSION, CaptionDocument, caption_format, has_section_headers, parse_caption,
     prepare_import_caption, validate_caption,
 )
 
@@ -363,6 +364,10 @@ class DatasetEntry:
     caption_locked: bool = False
 
 
+class CaptionTrimRequired(ValueError):
+    """An unlocked caption needs the user's approval to shorten its text."""
+
+
 class DatasetProject:
     def __init__(self, root: Path, entries: list[DatasetEntry], next_image_id: int | None = None,
                  caption_policy: str = "both"):
@@ -486,15 +491,18 @@ class DatasetProject:
 
     def import_images(self, paths: Iterable[str | Path], fit: str = "crop", background: str = "#000000",
                       recursive: bool = False, *, allow_upscale: bool = True,
-                      on_skip: Callable[[Path], None] | None = None) -> list[DatasetEntry]:
+                      on_skip: Callable[[Path], None] | None = None,
+                      get_caption_counter: Callable[[], TokenCounter | None] | None = None) -> list[DatasetEntry]:
         files = self._import_source_files(paths, recursive)
         return self._import_prepared_sources({path: None for path in files}, fit, background,
-                                             allow_upscale=allow_upscale, on_skip=on_skip)
+                                             allow_upscale=allow_upscale, on_skip=on_skip,
+                                             get_caption_counter=get_caption_counter)
 
     def import_approved_crops(self, crops: Iterable[ApprovedCrop], fit: str = "crop", background: str = "#000000",
                               *, allow_upscale: bool = True,
                               on_skip: Callable[[Path], None] | None = None,
-                              review_ids: dict[Path, str] | None = None) -> list[DatasetEntry]:
+                              review_ids: dict[Path, str] | None = None,
+                              get_caption_counter: Callable[[], TokenCounter | None] | None = None) -> list[DatasetEntry]:
         """Import only the supplied decisions, with whole-batch rollback on changed sources."""
         files = {}
         for crop in crops:
@@ -510,11 +518,12 @@ class DatasetProject:
         if not files:
             return []
         return self._import_prepared_sources(files, fit, background, allow_upscale=allow_upscale, on_skip=on_skip,
-                                             review_ids=review_ids)
+                                             review_ids=review_ids, get_caption_counter=get_caption_counter)
 
     def _import_prepared_sources(self, files: dict[Path, ApprovedCrop | None], fit: str, background: str, *,
                                  allow_upscale: bool, on_skip: Callable[[Path], None] | None,
-                                 review_ids: dict[Path, str] | None = None) -> list[DatasetEntry]:
+                                 review_ids: dict[Path, str] | None = None,
+                                 get_caption_counter: Callable[[], TokenCounter | None] | None = None) -> list[DatasetEntry]:
         if fit not in {"crop", "pad"}:
             raise ValueError("Fit must be 'crop' or 'pad'.")
         self._validate_entries()
@@ -532,6 +541,8 @@ class DatasetProject:
         moved: list[Path] = []
         previous = list(self.entries)
         previous_next_id = self.next_image_id
+        counter = self.caption_counter
+        batch_counter = cache(get_caption_counter) if get_caption_counter is not None else None
         with tempfile.TemporaryDirectory(prefix=".import-", dir=self.root) as temporary:
             stage = Path(temporary)
             for source, approved_crop in files.items():
@@ -547,7 +558,8 @@ class DatasetProject:
                     if on_skip is not None:
                         on_skip(source)
                     continue
-                source_text = prepare_import_caption(_read_caption_sidecar(source), self.caption_counter)
+                source_text = prepare_import_caption(_read_caption_sidecar(source), counter,
+                                                     get_caption_counter=batch_counter)
                 (stage / caption).write_text(source_text, encoding="utf-8", newline="\n")
                 _assert_crop_source_current(CropSource(source, 0, 0, identity))
                 imported.append(DatasetEntry(id=entry_id, image=image, caption=caption,
@@ -645,13 +657,19 @@ class DatasetProject:
         return _safe_child(self.image_dir, self._entry(entry_id).image)
 
     def caption_text(self, entry_id: int) -> str:
-        text = _safe_child(self.image_dir, self._entry(entry_id).caption).read_text(encoding="utf-8")
+        return self._entry_caption_text(self._entry(entry_id))
+
+    def _entry_caption_text(self, entry: DatasetEntry) -> str:
+        text = _safe_child(self.image_dir, entry.caption).read_text(encoding="utf-8")
         if self.legacy_plain_captions and not has_section_headers(text):
             return CaptionDocument(description=text).serialize("both")
         return text
 
     def caption_document(self, entry_id: int) -> CaptionDocument:
-        return parse_caption(self.caption_text(entry_id), self.caption_policy)
+        return self.caption_document_for_entry(self._entry(entry_id))
+
+    def caption_document_for_entry(self, entry: DatasetEntry) -> CaptionDocument:
+        return parse_caption(self._entry_caption_text(entry), self.caption_policy)
 
     def caption_body(self, entry_id: int, target: str | None = None) -> str:
         return self.caption_document(entry_id).body(self._caption_targets(target)[0])
@@ -663,20 +681,8 @@ class DatasetProject:
             raise ValueError(f"Unknown caption target: {target!r}.")
         return (target,)
 
-    def _validated_caption_text(self, text: str, counter: TokenCounter | None = None) -> str:
-        document = parse_caption(text, self.caption_policy)
-        counter = self.caption_counter if counter is None else counter
-        if counter is not None:
-            validate_caption(document, self.caption_policy, counter, require_complete=False)
-        return document.serialize(self.caption_policy)
-
-    def _trim_body(self, text: str) -> str:
-        # Validate the original before shortening: a forbidden marker beyond
-        # the fitting prefix must not disappear into an apparently valid edit.
-        check_caption_body(text)
-        if self.caption_counter is None:
-            return text
-        return self.caption_counter.truncate(text) if text.strip() else text
+    def _validated_caption_text(self, text: str) -> str:
+        return parse_caption(text, self.caption_policy).serialize(self.caption_policy)
 
     def save_caption_body(self, entry_id: int, target: str, text: str) -> None:
         targets = self._caption_targets(target)
@@ -698,24 +704,55 @@ class DatasetProject:
                 self.caption_policy = previous
                 raise
 
-    def set_caption_locked(self, entry_id: int, locked: bool) -> None:
-        """Persist one caption lock without changing its text or review status."""
+    def set_caption_locked(self, entry_id: int, locked: bool, *, approve_trim: bool = False) -> None:
+        """Lock a complete pair, shortening overflowing sections only with approval."""
         if type(locked) is not bool:
             raise ValueError("Caption lock status must be true or false.")
         entry = self._entry(entry_id)
         previous = entry.caption_locked
         if previous == locked:
             return
+        shortened = None
         if locked:
             document = self.caption_document(entry_id)
             if not (document.description.strip() and document.tags.strip()):
                 raise ValueError("Fill both Description and Tags before locking editing.")
-        entry.caption_locked = locked
-        try:
-            self.save()
-        except BaseException:
-            entry.caption_locked = previous
-            raise
+            counter = self.caption_counter
+            if counter is None:
+                raise ValueError("Load both SDXL tokenizers to check caption length before locking.")
+            counts = {name: counter.count(document.body(name)) for name in ("description", "tags")}
+            overflowing = [name for name, count in counts.items() if not count.valid]
+            if overflowing and not approve_trim:
+                details = "\n".join(f"{name.title()} · CLIP-L {counts[name].clip_l}/77 · CLIP-G {counts[name].clip_g}/77"
+                                    for name in overflowing)
+                raise CaptionTrimRequired(f"{entry.image} exceeds the 77-token limit.\n\n{details}")
+            if overflowing:
+                for name in overflowing:
+                    document = document.with_body(name, counter.truncate(document.body(name)))
+                validate_caption(document, self.caption_policy, counter)
+                shortened = document.serialize(self.caption_policy)
+
+        with ExitStack() as staging:
+            if shortened is not None:
+                # Publish shortened content only after the lock is durable.
+                # Even if the app stops between writes the original survives.
+                path = _safe_child(self.image_dir, entry.caption)
+                folder = staging.enter_context(tempfile.TemporaryDirectory(prefix=".lock-caption-", dir=self.root))
+                staged_caption = Path(folder) / path.name
+                _atomic_text(staged_caption, shortened)
+            entry.caption_locked = locked
+            try:
+                self.save()
+            except BaseException:
+                entry.caption_locked = previous
+                raise
+            if shortened is not None:
+                try:
+                    os.replace(staged_caption, path)
+                except BaseException:
+                    entry.caption_locked = previous
+                    self.save()
+                    raise
 
     def save_caption(self, entry_id: int, text: str) -> None:
         if not isinstance(text, str) or "\0" in text:
@@ -799,7 +836,6 @@ class DatasetProject:
                 body = document.body(section)
                 updated, replaces_body = edit_body(body)
                 if updated != body:
-                    updated = self._trim_body(updated)
                     document = document.with_body(section, updated)
                 if replaces_body:
                     reviewed.add(section)
@@ -906,7 +942,7 @@ class DatasetProject:
         return "; ".join(dict.fromkeys(reasons))
 
     def save_generated_bodies(self, entry_id: int, bodies: dict[str, str], incomplete_reason: str = "") -> None:
-        """Commit all requested bodies together after validation and strict trimming."""
+        """Commit all requested draft bodies together after structural validation."""
         entry = self._entry(entry_id)
         if entry.caption_locked:
             raise ValueError(f"Unlock the caption for {entry.image} before generating or refining it.")
@@ -914,7 +950,7 @@ class DatasetProject:
         for section, text in bodies.items():
             if section not in self._caption_targets(section) or not isinstance(text, str):
                 raise ValueError("Generated caption bodies must be text for a valid field.")
-            document = document.with_body(section, self._trim_body(text))
+            document = document.with_body(section, text)
         reason = self._caption_incomplete_after_review(entry, bodies, incomplete_reason)
         self._commit_generated_caption(entry, document.serialize(self.caption_policy), reason)
 
@@ -930,13 +966,7 @@ class DatasetProject:
             targets = self._caption_targets(target)
             document = self.caption_document(entry_id)
             for section in targets:
-                document = document.with_body(section, self._trim_body(text))
-            text = document.serialize(self.caption_policy)
-        elif self.caption_counter is not None:
-            document = parse_caption(text, self.caption_policy)
-            sections = ("description", "tags")
-            for section in sections:
-                document = document.with_body(section, self._trim_body(document.body(section)))
+                document = document.with_body(section, text)
             text = document.serialize(self.caption_policy)
         reviewed = self._caption_targets(target) if target is not None else (
             ("description", "tags"))

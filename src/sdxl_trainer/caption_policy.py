@@ -1,13 +1,13 @@
 """One caption contract for editing, import, verification and training.
 
-Section headings are file structure only. Each nonempty body is independently
-limited to one native CLIP window by both local SDXL tokenizers.
+Section headings are file structure only. Drafts retain their full text.
+Each finalized body must fit one native window on both SDXL tokenizers.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import re
-from typing import Any
+from typing import Any, Callable
 
 
 POLICY_VERSION = "strict-caption-v1"
@@ -167,20 +167,22 @@ def selected_bodies(document: CaptionDocument, policy: str, epoch: int = 0) -> t
     return result
 
 
-def prepare_import_caption(text: str, counter: Any) -> str:
-    """Import only explicitly sectioned captions with exact token limits."""
+def prepare_import_caption(text: str, counter: Any, *, get_caption_counter: Callable[[], Any] | None = None) -> str:
+    """Import explicitly sectioned captions once the configured tokenizers are ready."""
     empty = CaptionDocument().serialize("both")
-    if counter is None:
-        return empty
     lines = {line.strip() for line in text.removeprefix("\ufeff").splitlines()}
     if not {"**Description**", "**Tags**"} <= lines:
         return empty
     try:
         document = parse_caption(text, "both")
-        for name in ("description", "tags"):
-            body = document.body(name)
-            if body:
-                document = document.with_body(name, counter.truncate(body))
     except ValueError:
+        return empty
+    if not (document.description or document.tags):
+        return empty
+    # A configured tokenizer failing to start aborts the batch so it can be
+    # retried. A malformed source caption only affects its own image.
+    if get_caption_counter is not None:
+        counter = get_caption_counter()
+    if counter is None:
         return empty
     return document.serialize("both")

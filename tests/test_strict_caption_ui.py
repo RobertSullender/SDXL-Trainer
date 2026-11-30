@@ -1,5 +1,6 @@
 """Native structured caption workflows with exact fixture tokenization and no model weights."""
 import json
+from threading import Event
 
 from PIL import Image
 from PySide6.QtCore import QMimeData, Qt
@@ -8,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
 import pytest
 
-from sdxl_trainer import app as desktop
+from sdxl_trainer import app as desktop, dataset
 from sdxl_trainer.captioning import CaptionError
 from sdxl_trainer.caption_policy import LABELS
 from sdxl_trainer.dataset import DatasetProject, verify_finalized
@@ -33,11 +34,46 @@ def choose(combo, value):
     combo.setCurrentIndex(index)
 
 
-@pytest.mark.parametrize("folder", [False, True], ids=["files", "folder"])
-@pytest.mark.parametrize("review", [False, True], ids=["automatic", "review"])
-def test_picker_imports_valid_and_malformed_pairs_together(window, qt_app, tmp_path, monkeypatch, folder, review):
+@pytest.fixture
+def cold_import_runtime(window, tmp_path, monkeypatch):
+    """Use the desktop's real QProcess and hold its first descriptor until import starts."""
+    from test_tokens import rust_descriptor
+
+    descriptor = rust_descriptor()
+    ready = {"ready": True, "max_length": 77, "metadata": descriptor["metadata"], "descriptor": descriptor}
+    response = tmp_path / "token-response.json"
+    executable = fake_token_python(tmp_path, f"""
+import sys, time
+from pathlib import Path
+response = Path({str(response)!r})
+while not response.exists():
+    time.sleep(0.01)
+print(response.read_text(), flush=True)
+sys.stdin.read()
+""")
+    monkeypatch.setattr(window, "request_token_count", REAL_REQUEST_TOKEN_COUNT.__get__(window))
+    window.stop_tokens()
+    window.runtime.set_value(executable)
+    window.shared_training_model.set_values({"model_path": str(tmp_path / "local-model")})
+
+    def respond(*, fail=False):
+        stage = response.with_suffix(".tmp")
+        stage.write_text(json.dumps({"error": "Tokenizer fixture failed"} if fail else ready))
+        stage.replace(response)
+
+    yield respond
+    respond()
+
+
+@pytest.mark.parametrize(("folder", "review", "fail_first"), [
+    (False, False, False), (True, False, False), (False, True, False), (True, True, False),
+    (True, False, True), (True, True, True),
+], ids=["files", "folder", "review-files", "review-folder", "retry-folder", "resume-review"])
+def test_first_import_keeps_paired_text_during_tokenizer_startup(
+        window, qt_app, tmp_path, monkeypatch, cold_import_runtime, folder, review, fail_first):
     project = DatasetProject.create(tmp_path / "draft")
     window.set_project(project, created=True)
+    assert window.token_process is not None and window.local_counter is None
     originals = tmp_path / "sources"
     originals.mkdir()
     valid, bad = originals / "a.png", originals / "b.png"
@@ -53,25 +89,49 @@ def test_picker_imports_valid_and_malformed_pairs_together(window, qt_app, tmp_p
     reviews = []
 
     class Review:
-        def __init__(self, *args, session_state, **kwargs):
+        def __init__(self, *args, session_state, save_callback, **kwargs):
             self.session_state = session_state
+            self.save_callback = save_callback
 
         def exec(self):
-            reviews.append(len(self.session_state["rows"]))
+            reviews.append([row["status"] for row in self.session_state["rows"]])
             for row in self.session_state["rows"]:
                 row["status"] = "Approved"
+            self.save_callback(self.session_state)
             return QDialog.DialogCode.Accepted
 
         def deleteLater(self):
             pass
 
     monkeypatch.setattr(desktop, "CropReviewDialog", Review)
+    read_pair = Event()
+    read_sidecar = dataset._read_caption_sidecar
+    def read_with_signal(source):
+        text = read_sidecar(source)
+        if source == valid:
+            read_pair.set()
+        return text
+    monkeypatch.setattr(dataset, "_read_caption_sidecar", read_with_signal)
     assert window.review_crops.isChecked()
     window.review_crops.setChecked(review)
     window.import_images(folder)
+    wait_until(qt_app, read_pair.is_set)
+    assert window.local_counter is None
+    cold_import_runtime(fail=fail_first)
+    if fail_first:
+        wait_until(qt_app, lambda: window.task is None and bool(window.test_errors))
+        assert "tokenizer" in window.test_errors.pop().lower()
+        assert not project.entries and not list(project.image_dir.glob("Img-*"))
+        cold_import_runtime()
+        if review:
+            assert window.resume_crops_button.isEnabled()
+            window.resume_crop_review()
+            assert reviews[-1] == ["Approved", "Approved"]
+        else:
+            window.import_images(folder)
     wait_until(qt_app, lambda: len(project.entries) == 2 and window.task is None)
-    assert reviews == ([2] if review else [])
-    assert len(project.caption_body(1, "description").split()) == 75
+    assert len(reviews) == (1 + int(fail_first) if review else 0)
+    assert len(project.caption_body(1, "description").split()) == 90
     assert project.caption_body(1, "tags") == "Orange"
     assert project.caption_body(2, "description") == project.caption_body(2, "tags") == ""
     assert window.status.text() == "Imported 2 images." and not window.test_errors
@@ -168,30 +228,39 @@ def test_visible_section_editors_save_only_their_bodies_and_count_both(window, q
     assert window.tags_caption.toPlainText() == "Blue, Square, Studio"
 
 
-def test_editor_rejects_overflow_typing_but_allows_replacement_undo_and_spelling(window, qt_app, tmp_path):
-    project, _ = imported_project(tmp_path, 1)
-    window.set_project(project)
+def test_editor_can_backspace_through_a_token_increase_and_save_the_draft(window, qt_app, tmp_path):
+    project = structured_project(window, tmp_path, count=1)
+    from sdxl_trainer.tokens import TokenCounter
+    from test_tokens import Tokenizer
+
+    class CompoundTokenizer(Tokenizer):
+        def __call__(self, text, **kwargs):
+            result = super().__call__(text, **kwargs)
+            if "starfish" in text:
+                result["input_ids"].extend([4, 5, 6])
+            return result
+
+    counter = TokenCounter(Tokenizer(), CompoundTokenizer())
+    window.local_counter = project.caption_counter = counter
     editor = window.caption
-    full = " ".join(["word"] * 75)
-    editor.load_caption(full)
-    editor.moveCursor(QTextCursor.MoveOperation.End)
-    QTest.keyClicks(editor, " extra")
-    assert editor.toPlainText().strip() == full
-    assert window.local_counter.count(editor.toPlainText()).valid
+    editor.set_counter(counter)
+    suffix = " word" * 73
+    editor.setPlainText("star fish" + suffix)
+    assert "CLIP-G 77/77" in window.tokens_label.text()
+    assert not window.tokens_label.styleSheet()
     cursor = editor.textCursor()
-    cursor.select(QTextCursor.SelectionType.Document)
+    cursor.setPosition(5)
     editor.setTextCursor(cursor)
-    QTest.keyClicks(editor, "replacement")
-    assert editor.toPlainText() == "replacement"
-    editor.undo()
-    assert window.local_counter.count(editor.toPlainText()).valid
-    editor.load_caption("word")
-    cursor = editor.textCursor()
-    cursor.select(QTextCursor.SelectionType.Document)
-    editor._replace_spelling(cursor, "spelling correction")
-    assert editor.toPlainText() == "spelling correction"
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert editor.toPlainText() == "starfish" + suffix
+    assert "CLIP-G 79/77" in window.tokens_label.text() and "Over limit" in window.tokens_label.text()
+    assert "#ff8797" in window.tokens_label.styleSheet()
     assert window.save_caption()
-    assert project.caption_body(1, "description") == "spelling correction"
+    assert DatasetProject.open(project.root).caption_body(1, "description") == "starfish" + suffix
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert editor.toPlainText() == "stafish" + suffix
+    assert "Over limit" not in window.tokens_label.text() and not window.tokens_label.styleSheet()
+    assert window.save_caption()
 
 
 def test_editor_paste_ime_and_model_marker_guards(window, qt_app, tmp_path):
@@ -203,44 +272,62 @@ def test_editor_paste_ime_and_model_marker_guards(window, qt_app, tmp_path):
     notices = []
     editor.limit_notice.connect(notices.append)
     editor.insertFromMimeData(data)
-    assert not notices
-    assert window.local_counter.count(editor.toPlainText()).valid
-    assert len(editor.toPlainText().split()) == 75
+    assert not notices and len(editor.toPlainText().split()) == 120
     before = editor.toPlainText()
     editor.moveCursor(QTextCursor.MoveOperation.End)
     event = QInputMethodEvent()
     event.setCommitString(" anotherword")
     qt_app.sendEvent(editor, event)
-    assert editor.toPlainText() == before
+    assert editor.toPlainText() == before + " anotherword"
     data.setText("<|endoftext|>")
     editor.insertFromMimeData(data)
-    assert editor.toPlainText() == before
+    assert editor.toPlainText() == before + " anotherword"
     assert window.save_caption()
-    assert window.local_counter.count(project.caption_body(1, "description")).valid
+    assert project.caption_body(1, "description") == editor.toPlainText().strip()
 
 
-def test_rejected_spelling_edit_keeps_native_undo_redo_valid(window, qt_app, tmp_path):
-    project, _ = imported_project(tmp_path, 1)
-    window.set_project(project)
+def test_overlong_spelling_edit_keeps_native_undo_and_redo(window, qt_app, tmp_path):
+    project = structured_project(window, tmp_path, count=1)
     editor = window.caption
     full = " ".join(["word"] * 75)
     editor.load_caption(full)
     cursor = editor.textCursor()
-    cursor.setPosition(0)
     cursor.select(QTextCursor.SelectionType.WordUnderCursor)
     editor._replace_spelling(cursor, "two words")
-    assert editor.toPlainText() == full
-    cursor = editor.textCursor()
-    cursor.setPosition(0)
-    cursor.select(QTextCursor.SelectionType.WordUnderCursor)
-    editor._replace_spelling(cursor, "replacement")
     accepted = editor.toPlainText()
-    assert accepted.startswith("replacement ") and window.local_counter.count(accepted).valid
+    assert accepted.startswith("two words ") and not window.local_counter.count(accepted).valid
     editor.undo()
     assert editor.toPlainText() == full
     editor.redo()
     assert editor.toPlainText() == accepted
-    assert window.local_counter.count(editor.toPlainText()).valid
+
+
+def test_lock_overlong_pair_warns_and_cancel_preserves_both_drafts(window, qt_app, tmp_path, monkeypatch):
+    project = structured_project(window, tmp_path, count=1)
+    window.caption.setPlainText("detail " * 100)
+    window.tags_caption.setPlainText("tag " * 80)
+    questions = []
+    answers = iter([QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes])
+    def answer(*args):
+        questions.append(args)
+        return next(answers)
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    window.caption_lock.click()
+    assert not project.entries[0].caption_locked and not window.caption.isReadOnly()
+    assert DatasetProject.open(project.root).caption_body(1, "description").split() == ["detail"] * 100
+    assert project.caption_body(1, "tags").split() == ["tag"] * 80
+    assert questions[0][4] == QMessageBox.StandardButton.Cancel
+    for name in ("Description", "Tags"):
+        assert name in questions[0][2]
+    window.caption_lock.click()
+    assert len(questions) == 2 and window.caption_lock.isChecked()
+    assert DatasetProject.open(project.root).entries[0].caption_locked
+    assert window.caption.toPlainText().split() == ["detail"] * 75
+    assert window.tags_caption.toPlainText().split() == ["tag"] * 75
+    assert not window.tokens_label.styleSheet() and "CLIP-G 77/77" in window.tokens_label.text()
+    window.caption_lock.click()
+    window.caption_lock.click()
+    assert len(questions) == 2 and window.caption.isReadOnly()
 
 
 def test_tokenizer_unavailable_and_pair_lock_disable_both_editors(window, tmp_path):
@@ -308,7 +395,7 @@ def install_server(window, monkeypatch, callback):
     return calls
 
 
-def test_selected_pair_generation_uses_two_requests_per_image_one_server_and_strict_limits(window, qt_app, tmp_path, monkeypatch):
+def test_selected_pair_generation_uses_two_requests_per_image_one_server_and_keeps_full_drafts(window, qt_app, tmp_path, monkeypatch):
     project = structured_project(window, tmp_path)
     window.images.item(1).setSelected(True)
     calls = install_server(window, monkeypatch, lambda server, image, cancel:
@@ -319,8 +406,8 @@ def test_selected_pair_generation_uses_two_requests_per_image_one_server_and_str
     assert [call[0] for call in calls[1:-1]] == ["Img-1.png", "Img-1.png", "Img-2.png", "Img-2.png"]
     assert [call[1] for call in calls[1:-1]] == ["Description request", "Tags request"] * 2
     for entry in project.entries:
-        assert window.local_counter.count(project.caption_body(entry.id, "description")).valid
-        assert window.local_counter.count(project.caption_body(entry.id, "tags")).valid
+        for section in ("description", "tags"):
+            assert project.caption_body(entry.id, section) == section.title() + " " + " ".join(["detail"] * 100)
         assert not entry.caption_incomplete_reason
     assert not window.test_errors
 
@@ -360,7 +447,7 @@ def test_cancellation_between_pair_requests_preserves_entire_previous_pair(windo
 
 
 @pytest.mark.parametrize("existing_words", [0, 2, 70, 75])
-def test_generated_append_fits_comma_separated_words_without_replacing_user_text(window, qt_app, tmp_path, monkeypatch, existing_words):
+def test_generated_append_keeps_all_words_and_existing_text(window, qt_app, tmp_path, monkeypatch, existing_words):
     project = structured_project(window, tmp_path, count=1)
     original = " ".join(["old"] * existing_words)
     project.save_caption_body(1, "tags", original)
@@ -369,8 +456,7 @@ def test_generated_append_fits_comma_separated_words_without_replacing_user_text
     calls = install_server(window, monkeypatch, lambda *args: "new " * 28 + "new\nnew")
     window.gen_append_button.click()
     wait_until(qt_app, lambda: window.task is None)
-    appended = min(30, 75 - existing_words)
-    expected = ", ".join(filter(None, (original, " ".join(["new"] * appended))))
+    expected = ", ".join(filter(None, (original, " ".join(["new"] * 30))))
     assert project.caption_body(1, "tags") == expected
     assert project.caption_body(1, "description") == "Description for image 1."
     assert len(calls) == 3 and not window.test_errors
@@ -380,7 +466,7 @@ def test_generated_append_fits_comma_separated_words_without_replacing_user_text
     (Qt.KeyboardModifier.ControlModifier, 0, [0, 2]),
     (Qt.KeyboardModifier.ShiftModifier, 1, [1, 2]),
 ])
-def test_caption_selected_honors_ctrl_shift_selection_with_mandatory_trim(window, qt_app, tmp_path, monkeypatch, modifier, end_row, rows):
+def test_caption_selected_honors_ctrl_shift_selection_and_saves_full_draft(window, qt_app, tmp_path, monkeypatch, modifier, end_row, rows):
     project, _ = imported_project(tmp_path, 4)
     for entry in project.entries:
         project.save_caption_body(entry.id, "description", f"Original {entry.id}")
@@ -395,7 +481,8 @@ def test_caption_selected_honors_ctrl_shift_selection_with_mandatory_trim(window
     assert [call[0] for call in calls[1:-1]] == [f"Img-{row + 1}.png" for row in rows]
     for row, entry in enumerate(project.entries):
         text = project.caption_body(entry.id, "description")
-        assert text == window.local_counter.truncate("detail " * 100) if row in rows else text == f"Original {entry.id}"
+        expected = " ".join(["detail"] * 100) if row in rows else f"Original {entry.id}"
+        assert text == expected
     assert window.images.currentRow() == end_row and not window.test_errors
 
 
@@ -457,24 +544,86 @@ def test_inline_manual_tools_follow_view_and_selected_scope_and_skip_locks(windo
     assert window.caption_workflow.currentText() == "Manual:Description/Tags"
     assert window.manual_tools.isVisible() and not window.generate_tools.isVisible()
     assert not window.caption.isReadOnly()
+    assert window.bulk_operation.currentData() == "append"
+    assert [window.bulk_operation.itemData(i) for i in range(window.bulk_operation.count())] == [
+        "append", "prepend", "empty", "clear"]
+    assert window.bulk_text.placeholderText() == "Text to apply to the bulk selection for Description..."
     window.caption_view.setCurrentIndex(1)
     assert not window.tags_caption.isReadOnly()
+    assert window.bulk_text.placeholderText() == "Text to apply to the bulk selection for Tags..."
     window.bulk_text.setPlainText("Night")
     choose(window.bulk_operation, "append")
     assert window.bulk_apply.text() == "Append to Tags (1)"
     window.bulk_apply.click()
     wait_until(qt_app, lambda: window.task is None)
+    assert window.bulk_text.toPlainText() == ""
     assert [project.caption_body(n, "tags") for n in (1, 2, 3)] == [
         "Image 1, Blue, Night", "Image 2, Blue", "Image 3, Blue"]
+    window.bulk_text.setPlainText("No operation")
+    window.bulk_operation.setCurrentIndex(-1)
+    assert not window.bulk_apply.isEnabled()
+    window.bulk_caption()
+    assert window.task is None and project.caption_body(1, "tags") == "Image 1, Blue, Night"
+    choose(window.bulk_operation, "append")
     window.caption_view.setCurrentIndex(0)
-    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("Manual tools apply inline"))
-    choose(window.bulk_scope, "all")
-    choose(window.bulk_operation, "set")
-    assert window.bulk_apply.text() == "Set Description (2)"
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("Appending is applied inline"))
+    window.bulk_text.setPlainText("New detail")
     window.bulk_apply.click()
     wait_until(qt_app, lambda: window.task is None)
     assert [project.caption_body(n, "description") for n in (1, 2, 3)] == [
-        "Night", "Description for image 2.", "Night"]
+        "Description for image 1., New detail", "Description for image 2.", "Description for image 3."]
+
+
+def test_manual_clear_requires_confirmation_each_time_and_clears_input_only_on_success(
+        window, qt_app, tmp_path, monkeypatch):
+    project = structured_project(window, tmp_path, count=3)
+    project.set_caption_locked(2, True)
+    window.reload_captions()
+    window.images.item(1).setSelected(True)
+    choose(window.caption_workflow, "manual")
+    window.caption_view.setCurrentIndex(1)
+    window.bulk_text.setPlainText("Keep until applied")
+    choose(window.bulk_operation, "clear")
+    original = [project.caption_body(i, "tags") for i in (1, 2, 3)]
+    confirmations = []
+    answers = iter([QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes,
+                    QMessageBox.StandardButton.Cancel])
+    def confirm(_parent, _title, message, buttons, default):
+        assert "Tags" in message and "1 selected" in message
+        assert buttons & QMessageBox.StandardButton.Yes and default == QMessageBox.StandardButton.Cancel
+        confirmations.append(message)
+        return next(answers)
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    window.bulk_apply.click()
+    assert window.task is None and window.bulk_text.toPlainText() == "Keep until applied"
+    assert [project.caption_body(i, "tags") for i in (1, 2, 3)] == original
+    window.bulk_apply.click()
+    wait_until(qt_app, lambda: window.task is None)
+    assert [project.caption_body(i, "tags") for i in (1, 2, 3)] == ["", *original[1:]]
+    assert window.bulk_text.toPlainText() == ""
+    window.bulk_apply.click()
+    assert len(confirmations) == 3
+    assert project.caption_body(1, "description") == "Description for image 1."
+    window.images.clearSelection()
+    assert not window.bulk_apply.isEnabled()
+
+
+def test_manual_keeps_input_after_failed_apply_and_preserves_work_in_other_fields(
+        window, qt_app, tmp_path, monkeypatch):
+    project = structured_project(window, tmp_path, count=2)
+    choose(window.caption_workflow, "manual")
+    window.images.item(1).setSelected(True)
+    window.caption.setPlainText("Reviewed description")
+    window.bulk_text.setPlainText("In a studio")
+    def fail_apply(*args, **kwargs):
+        raise OSError("Temporary write failure")
+    monkeypatch.setattr(project, "apply_bulk_caption", fail_apply)
+    window.bulk_apply.click()
+    wait_until(qt_app, lambda: window.task is None)
+    assert window.bulk_text.toPlainText() == "In a studio"
+    assert window.test_errors and "write failure" in window.test_errors[-1]
+    assert [project.caption_body(i, "description") for i in (1, 2)] == [
+        "Reviewed description", "Description for image 2."]
 
 
 def test_structured_export_has_per_body_metadata_without_duplicate_images(window, tmp_path):

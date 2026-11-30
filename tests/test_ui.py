@@ -405,7 +405,7 @@ def test_cancelling_crop_scan_never_opens_review(window, qt_app, tmp_path, monke
 
 
 @pytest.mark.parametrize(("operation", "first", "second"), [
-    ("set", "yoga", "yoga"), ("prepend", "yoga", "yoga, Pending detail"),
+    ("prepend", "yoga", "yoga, Pending detail"),
     ("empty", "yoga", "Pending detail"), ("append", "yoga", "Pending detail, yoga"),
     ("clear", "", ""),
 ])
@@ -422,6 +422,7 @@ def test_inline_bulk_flushes_edits_in_scope(window, qt_app, tmp_path, monkeypatc
     window.bulk_apply.click()
     wait_until(qt_app, lambda: window.task is None)
     assert [project.caption_body(i, "description") for i in (1, 2, 3)] == [first, "", second]
+    assert window.bulk_text.toPlainText() == ""
     assert not window.test_errors
 
 

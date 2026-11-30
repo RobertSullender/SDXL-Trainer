@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.57
+
+- Restrict Manual caption operations to selected unlocked images. Default to Append, support Prepend and Fill empty, and confirm each Clear. Clear the bulk input after successful application.
+- Suggest tags and phrases from the open dataset while typing in the caption and bulk editors. Tab accepts the highlighted suggestion.
+- Preserve full draft captions during import, generation and editing. Show over-limit counts in red, and ask before shortening overlong sections when locking. Finalized captions still fit both SDXL text encoders.
+
+## 0.1.56
+
+- Fix blank Description and Tags on the first import into an empty project. File, folder and approved-crop imports now use the selected model's tokenizers as soon as a valid TXT pair needs them.
+- Preserve the draft and saved crop approvals if the configured tokenizers fail to load so the import can be retried.
+
 ## 0.1.55
 
 - Stack **Remove Image** above **Re-crop Image** in the upper-right corner of the Dataset preview.

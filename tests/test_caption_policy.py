@@ -138,11 +138,11 @@ def test_import_skips_unsupported_pairs(text, counter):
     assert parse_caption(prepare_import_caption(text, counter), "both") == CaptionDocument()
 
 
-def test_import_trims_each_section_independently(counter):
+def test_import_preserves_full_length_of_each_section(counter):
     source = "\ufeff**Description**\r\n" + "Word " * 95 + "\r\n\r\n**Tags**\r\n" + "Blue " * 110
     doc = parse_caption(prepare_import_caption(source, counter), "both")
-    assert doc.description.split() == ["Word"] * 75
-    assert doc.tags.split() == ["Blue"] * 75
+    assert doc.description.split() == ["Word"] * 95
+    assert doc.tags.split() == ["Blue"] * 110
 
 
 def test_import_without_exact_tokenizers_still_allows_image():

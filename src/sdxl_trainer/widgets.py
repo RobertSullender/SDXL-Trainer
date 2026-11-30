@@ -265,11 +265,11 @@ class CaptionEditor(SpellCheckedEditor):
         self.counter = None
         self._requested_readonly = False
         super().setReadOnly(True)
-        self._checking_limit = False
+        self._checking_body = False
         self._loading_caption = False
         self._valid_text = ""
         self._valid_position = 0
-        self.textChanged.connect(self._enforce_limit)
+        self.textChanged.connect(self._enforce_body)
         self.cursorPositionChanged.connect(self._remember_cursor)
 
     def set_counter(self, counter):
@@ -291,13 +291,13 @@ class CaptionEditor(SpellCheckedEditor):
             self._loading_caption = False
 
     def _remember_cursor(self):
-        if not self._checking_limit and self.toPlainText() == self._valid_text:
+        if not self._checking_body and self.toPlainText() == self._valid_text:
             self._valid_position = self.textCursor().position()
 
-    def _fits(self, text):
+    def _valid_body(self, text):
         try:
             check_caption_body(text)
-            return self.counter.count(text).valid
+            return True
         except (ValueError, TypeError):
             return False
 
@@ -313,27 +313,27 @@ class CaptionEditor(SpellCheckedEditor):
         if self.counter is not None and not self.isReadOnly() and text and not control:
             if text == "\r":
                 text = "\n"
-            if all(char >= " " or char == "\n" for char in text) and not self._fits(self._candidate(text)):
-                self.limit_notice.emit("77-token limit reached. Shorten or replace existing text to add more.")
+            if all(char >= " " or char == "\n" for char in text) and not self._valid_body(self._candidate(text)):
+                self.limit_notice.emit("Section headings and model start/end markers are added automatically.")
                 event.accept()
                 return
         super().keyPressEvent(event)
 
     def _replace_spelling(self, cursor, text):
-        if self.counter is not None and not self._fits(self._candidate(text, cursor)):
-            self.limit_notice.emit("Spelling replacement exceeds the 77-token limit.")
+        if self.counter is not None and not self._valid_body(self._candidate(text, cursor)):
+            self.limit_notice.emit("Spelling replacement contains a reserved caption heading or model marker.")
             return
         super()._replace_spelling(cursor, text)
 
-    def _enforce_limit(self):
-        if self._loading_caption or self._checking_limit or self.counter is None:
+    def _enforce_body(self):
+        if self._loading_caption or self._checking_body or self.counter is None:
             return
         text = self.toPlainText()
-        if self._fits(text):
+        if self._valid_body(text):
             self._valid_text = text
             self._valid_position = self.textCursor().position()
             return
-        self._checking_limit = True
+        self._checking_body = True
         try:
             with QSignalBlocker(self):
                 self.undo()
@@ -343,37 +343,15 @@ class CaptionEditor(SpellCheckedEditor):
                 cursor.setPosition(min(self._valid_position, self.document().characterCount() - 1))
                 self.setTextCursor(cursor)
         finally:
-            self._checking_limit = False
-        self.limit_notice.emit("Caption must fit both CLIP tokenizers within 77 tokens. Model start/end markers are added automatically.")
+            self._checking_body = False
+        self.limit_notice.emit("Section headings and model start/end markers are added automatically.")
 
     def insertFromMimeData(self, source):
-        if self.isReadOnly() or self.counter is None or not source.hasText():
+        if self.isReadOnly():
+            return
+        if not source.hasText():
             return super().insertFromMimeData(source)
-        cursor = self.textCursor()
-        full = self.toPlainText()
-        # QTextCursor offsets are UTF-16 positions.
-        encoded = full.encode("utf-16-le")
-        before = encoded[:cursor.selectionStart() * 2].decode("utf-16-le")
-        after = encoded[cursor.selectionEnd() * 2:].decode("utf-16-le")
-        inserted = source.text()
-        try:
-            check_caption_body(before + inserted + after)
-        except ValueError:
+        if not self._valid_body(self._candidate(source.text())):
             self.limit_notice.emit("Paste rejected: put only caption text in this field. Section headings and model markers are added automatically.")
             return
-        if self._fits(before + inserted + after):
-            return super().insertFromMimeData(source)
-        from .tokens import _can_end_unicode_prefix
-        ends = [0] + [i for i in range(1, len(inserted) + 1) if _can_end_unicode_prefix(inserted, i)]
-        low, high = 0, len(ends)
-        while low < high:
-            middle = (low + high) // 2
-            if self._fits(before + inserted[:ends[middle]] + after):
-                low = middle + 1
-            else:
-                high = middle
-        end = ends[max(0, low - 1)]
-        while end and not self._fits(before + inserted[:end] + after):
-            end -= 1
-        if end:
-            cursor.insertText(inserted[:end])
+        super().insertFromMimeData(source)

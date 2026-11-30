@@ -27,6 +27,18 @@ import time
 from PIL import Image
 
 
+def append_generated_text(existing: str, generated: str) -> str:
+    """Add generated wording to the draft on the same line."""
+    addition = " ".join(generated.split()).lstrip(", ")
+    if not addition:
+        return existing
+    current = existing.rstrip()
+    if not current:
+        return addition
+    separator = " " if current.endswith(",") else ", "
+    return current + separator + addition
+
+
 class CaptionError(RuntimeError):
     """An actionable captioning error."""
 

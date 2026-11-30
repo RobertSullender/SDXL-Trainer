@@ -1,6 +1,7 @@
 """Native, offline desktop UI. GPU workloads live in separate managed processes."""
 from __future__ import annotations
 
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import asdict, fields, replace
 import json
@@ -22,11 +23,12 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, file_dialogs
-from .captioning import CaptionConfig, CaptionServer
+from .captioning import CaptionConfig, CaptionServer, append_generated_text
 from .caption_policy import check_caption_body
-from .tokens import TokenCounter, append_caption_to_fit
+from .caption_suggestions import ProjectSuggestions, SuggestingCaptionEditor
+from .tokens import TokenCounter
 from .crop_review import CropReviewDialog
-from .dataset import DatasetProject, validate_project_name
+from .dataset import CaptionTrimRequired, DatasetProject, validate_project_name
 from .crop_sessions import (
     create_session, has_remaining, import_approved, load_session, save_session, source_from_dict, source_to_dict,
 )
@@ -46,13 +48,14 @@ from .training.config import (
     DEFAULT_UNET_LEARNING_RATES, TrainingConfig, checkpoint_run_folder, fast_training_settings,
     has_checkpoint_metadata, preflight, run_checkpoints,
 )
-from .widgets import CaptionEditor, ConfigForm, PathField, Task
+from .widgets import ConfigForm, PathField, Task
 from .theme import FILE_DIALOG_OPTIONS, apply_theme
 
 
 ROOT = Path(__file__).resolve().parent
 CAPTION_PATH_FIELDS = ("server_executable", "model_path", "mmproj_path")
 TRAINING_MODEL_FIELDS = ("model_path", "model_variant")
+TOKENIZER_STARTUP_SECONDS = 60
 
 
 
@@ -99,6 +102,7 @@ class Window(QMainWindow):
         self.process = None
         self._completed_training = False
         self.token_process = None
+        self._token_startup = None
         self.token_buffer = b""
         self.token_ready = False
         self.local_counter = None
@@ -302,8 +306,9 @@ class Window(QMainWindow):
         self.caption_lock.toggled.connect(self.set_current_caption_locked)
         controls.addWidget(self.caption_lock)
         panel.addLayout(controls)
-        self.caption = CaptionEditor(self.checker)
-        self.tags_caption = CaptionEditor(self.checker)
+        self.caption_suggestions = ProjectSuggestions(self)
+        self.caption = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
+        self.tags_caption = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
         self.caption_tabs = QStackedWidget()
         for editor in (self.caption, self.tags_caption):
             self.caption_tabs.addWidget(editor)
@@ -347,23 +352,17 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         self.bulk_operation = QComboBox()
         self.bulk_operation.setAccessibleName("Bulk caption operation")
-        for label, key in (("Set caption", "set"), ("Prepend", "prepend"), ("Append", "append"),
+        for label, key in (("Append", "append"), ("Prepend", "prepend"),
                            ("Fill empty", "empty"), ("Clear", "clear")):
             self.bulk_operation.addItem(label, key)
-        self.bulk_scope = QComboBox()
-        self.bulk_scope.setAccessibleName("Images to edit")
-        self.bulk_scope.addItem("Selected images", "selected")
-        self.bulk_scope.addItem("All draft images", "all")
         row.addWidget(self.bulk_operation)
-        row.addWidget(self.bulk_scope)
         self.bulk_apply = button("Apply", self.bulk_caption)
         row.addWidget(self.bulk_apply)
         row.addStretch()
         manual.addLayout(row)
-        self.bulk_text = CaptionEditor(self.checker)
+        self.bulk_text = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
         self.bulk_text.setMinimumHeight(38)
         self.bulk_text.setMaximumHeight(66)
-        self.bulk_text.setPlaceholderText("Text to apply to the visible section…")
         self.bulk_text.limit_notice.connect(lambda message: self.status.setText(message))
         manual.addWidget(self.bulk_text)
         panel.addWidget(self.manual_tools)
@@ -376,7 +375,6 @@ class Window(QMainWindow):
         self.caption_workflow.currentIndexChanged.connect(self.update_caption_workflow)
         self.caption_tabs.currentChanged.connect(self.update_caption_workflow)
         self.bulk_operation.currentIndexChanged.connect(self.update_bulk_controls)
-        self.bulk_scope.currentIndexChanged.connect(self.update_bulk_controls)
         self.bulk_text.textChanged.connect(self.update_bulk_controls)
         self.images.itemSelectionChanged.connect(self.update_clear_captions_button)
         self.update_clear_captions_button()
@@ -895,7 +893,7 @@ class Window(QMainWindow):
         self._legacy_training_project = ""
         self.project = project
         self.bulk_text.load_caption("")
-        self.bulk_scope.setCurrentIndex(0)
+        self.bulk_operation.setCurrentIndex(0)
         project.caption_counter = self.local_counter
         self._set_project_caption_form(values, True)
         self._training_mode_profiles = mode_profiles
@@ -915,6 +913,8 @@ class Window(QMainWindow):
                 self._select_project_dataset(first_bucket)
             self._suggest_run()
         self.refresh_images()
+        if not project.entries and self.model_field.value():
+            self.request_token_count()
         self.save_settings()
 
     @staticmethod
@@ -1042,7 +1042,7 @@ class Window(QMainWindow):
                     field.set_value(self._caption_defaults[name])
             self.project = None
             self.bulk_text.load_caption("")
-            self.bulk_scope.setCurrentIndex(0)
+            self.bulk_operation.setCurrentIndex(0)
             self._prompt_presets = default_prompt_presets()
             self._prompt_preset = "description"
             with QSignalBlocker(self.prompt_preset):
@@ -1111,6 +1111,7 @@ class Window(QMainWindow):
                       done, cancellable=False)
 
     def refresh_images(self, select_id=None):
+        self.caption_suggestions.refresh(self.project)
         self.thumbnail_timer.stop()
         self._thumbnail_ids.clear()
         self.images.blockSignals(True)
@@ -1138,7 +1139,7 @@ class Window(QMainWindow):
             for editor in (self.caption, self.tags_caption):
                 with QSignalBlocker(editor):
                     editor.load_caption("")
-            self.tokens_label.setText("CLIP-L —/77 · CLIP-G —/77")
+            self._show_token_status("CLIP-L —/77 · CLIP-G —/77")
         self.update_clear_captions_button()
         self.update_resume_crops_button()
         self._queue_thumbnail_load()
@@ -1202,10 +1203,12 @@ class Window(QMainWindow):
         self.request_token_count()
 
     def _load_caption_editors(self, entry_id):
+        self.caption_suggestions.dismissed.emit()
         self._caption_load_error = False
         try:
             doc = self.project.caption_document(entry_id)
             values = (doc.description, doc.tags)
+            self.caption_suggestions.remember(entry_id, doc)
         except ValueError as exc:
             self._caption_load_error = True
             for editor in (self.caption, self.tags_caption):
@@ -1219,6 +1222,7 @@ class Window(QMainWindow):
                 editor.load_caption(value)
 
     def reload_captions(self):
+        self.caption_suggestions.refresh(self.project)
         # Clear the editor identity before reloading saved captions. The list
         # keeps its selection and scroll position because its rows are reused.
         for row, entry in enumerate(self.project.entries):
@@ -1307,6 +1311,7 @@ class Window(QMainWindow):
                     edited = doc.with_body("description", self.caption.toPlainText()).with_body("tags", self.tags_caption.toPlainText())
                     if edited != doc:
                         self.project.save_caption(self.entry_id, edited.serialize("both"))
+                        self.caption_suggestions.remember(self.entry_id, edited)
                 for row in range(self.images.count()):
                     item = self.images.item(row)
                     if item.data(Qt.ItemDataRole.UserRole) == entry.id:
@@ -1324,7 +1329,7 @@ class Window(QMainWindow):
         with QSignalBlocker(self.caption_lock):
             self.caption_lock.setChecked(bool(entry and entry.caption_locked))
         filled = self.caption.toPlainText().strip() and self.tags_caption.toPlainText().strip()
-        self.caption_lock.setEnabled(bool(entry and (entry.caption_locked or (filled and not self._caption_load_error))))
+        self.caption_lock.setEnabled(bool(entry and (entry.caption_locked or (filled and self.local_counter is not None and not self._caption_load_error))))
         for editor in (self.caption, self.tags_caption):
             editor.setReadOnly(entry is None or entry.caption_locked or self.local_counter is None or self._caption_load_error)
 
@@ -1337,15 +1342,26 @@ class Window(QMainWindow):
             self.sync_caption_lock()
             return
         try:
-            self.project.set_caption_locked(entry.id, bool(locked))
+            try:
+                self.project.set_caption_locked(entry.id, bool(locked))
+            except CaptionTrimRequired as exc:
+                choice = QMessageBox.question(
+                    self, "Shorten caption and lock editing?",
+                    f"{exc}\n\nShorten the listed sections to fit both text encoders and lock this caption? "
+                    "Cancel to keep editing the full draft.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if choice != QMessageBox.StandardButton.Yes:
+                    self.sync_caption_lock()
+                    return
+                self.project.set_caption_locked(entry.id, True, approve_trim=True)
         except Exception as exc:
             self.sync_caption_lock()
             self.error(f"Could not save caption lock: {exc}")
             return
-        if not locked:
-            # Reload authoritative text before editing, including any external
-            # changes made while the app kept this caption read-only.
-            self._load_caption_editors(entry.id)
+        self._load_caption_editors(entry.id)
+        self.request_token_count()
         for item in self.images.findItems("", Qt.MatchFlag.MatchContains):
             if item.data(Qt.ItemDataRole.UserRole) == entry.id:
                 item.setText(self._image_item_text(entry))
@@ -1356,7 +1372,6 @@ class Window(QMainWindow):
         if not locked:
             self.caption_tabs.currentWidget().moveCursor(QTextCursor.MoveOperation.End)
             self.caption_tabs.currentWidget().setFocus()
-            self.request_token_count()
 
     def model_changed(self, *_):
         if not self.save_caption():
@@ -1367,6 +1382,9 @@ class Window(QMainWindow):
     def stop_tokens(self):
         process = self.token_process
         self.token_process = None
+        if self._token_startup is not None and not self._token_startup.done():
+            self._token_startup.set_exception(RuntimeError("The selected tokenizer changed. Retry the import."))
+        self._token_startup = None
         if process:
             process.kill()
             process.waitForFinished(1000)
@@ -1386,37 +1404,79 @@ class Window(QMainWindow):
             environment.insert(name, value)
         return environment
 
+    def _show_token_status(self, message, *, over_limit=False):
+        style = "color: #ff8797;" if over_limit else ""
+        if self.tokens_label.styleSheet() != style:
+            self.tokens_label.setStyleSheet(style)
+        self.tokens_label.setText(message)
+
     def request_token_count(self):
         if self.local_counter is not None:
             section = self.active_section()
             text = self.caption_tabs.currentWidget().toPlainText()
             count = self.local_counter.count(text)
-            self.tokens_label.setText(f"{section.title()} · CLIP-L {count.clip_l}/77 · CLIP-G {count.clip_g}/77")
+            message = f"{section.title()} · CLIP-L {count.clip_l}/77 · CLIP-G {count.clip_g}/77"
+            if not count.valid:
+                message += " · Over limit"
+            self._show_token_status(message, over_limit=not count.valid)
             return
         if not hasattr(self, "runtime") or not self.model_field.value():
-            self.tokens_label.setText("Select a base model in Training for exact counts")
+            self._show_token_status("Select a base model in Training for exact counts")
             return
-        if not self.token_process:
+        self._start_tokenizer()
+
+    def _start_tokenizer(self):
+        if self.token_process is None:
+            self._token_startup = Future()
             process = QProcess(self)
             self.token_process = process
             process.setProcessEnvironment(self.process_environment())
             process.readyReadStandardOutput.connect(lambda: self.read_tokens(process))
             process.errorOccurred.connect(lambda _: self.token_failed(process, "Tokenizer runtime unavailable; see Models & runtime"))
             process.finished.connect(lambda *_: self.token_failed(process, "Tokenizer stopped; check runtime and base model"))
+            deadline = QTimer(process)
+            deadline.setSingleShot(True)
+            deadline.timeout.connect(lambda: self.token_failed(process, "Tokenizer startup timed out"))
+            deadline.start(TOKENIZER_STARTUP_SECONDS * 1000)
             process.start(self.runtime.value(), ["-m", "sdxl_trainer.runtime", "tokens", "--model", self.model_field.value()])
+        return self._token_startup
+
+    def _import_caption_counter(self):
+        """Capture one tokenizer for the batch. Only a valid sidecar waits for startup."""
+        counter = self.local_counter
+        if counter is not None:
+            return lambda: counter
+        if not self.model_field.value():
+            return None
+        startup = self._start_tokenizer()
+
+        def get_counter():
+            # The GUI handles process signals while the import thread waits.
+            try:
+                return startup.result(timeout=TOKENIZER_STARTUP_SECONDS + 5)
+            except TimeoutError as exc:
+                raise RuntimeError("Tokenizer startup timed out. Check the selected runtime and base model, then retry.") from exc
+
+        return get_counter
 
     def token_failed(self, process, message):
         if process is self.token_process:
-            self.tokens_label.setText(message)
+            self._show_token_status(message)
             self.token_process = None
+            self._token_startup.set_exception(RuntimeError(
+                f"{message}. Check the selected runtime and base model, then retry the import."
+            ))
             self.token_ready = False
             self.token_buffer = b""
             self.local_counter = None
             if self.project:
                 self.project.caption_counter = None
             self.sync_caption_lock()
-            process.kill()
-            process.deleteLater()
+            if process.state() == QProcess.ProcessState.NotRunning:
+                process.deleteLater()
+            else:
+                process.finished.connect(process.deleteLater)
+                process.kill()
 
     def read_tokens(self, process=None):
         process = self.token_process if process is None else process
@@ -1432,15 +1492,21 @@ class Window(QMainWindow):
                 value = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(value, dict):
+                self.token_failed(process, "Tokenizer returned an invalid startup response")
+                return
             if "error" in value:
-                self.tokens_label.setText(value["error"][:120])
+                self.token_failed(process, str(value["error"])[:300])
+                return
             elif value.get("ready"):
                 try:
                     self.local_counter = TokenCounter.from_descriptor(value["descriptor"])
                 except (KeyError, ValueError, RuntimeError, ImportError) as exc:
                     self.token_failed(process, f"Exact caption tokenizer unavailable: {exc}")
                     return
+                self.token_process = None
                 self.token_ready = True
+                self._token_startup.set_result(self.local_counter)
                 if self.project:
                     self.project.caption_counter = self.local_counter
                 for editor in (self.caption, self.tags_caption):
@@ -1450,7 +1516,6 @@ class Window(QMainWindow):
                 self.request_token_count()
                 # Only the lightweight native tokenizers stay in the desktop.
                 # Release the ML bootstrap process after its descriptor export.
-                self.token_process = None
                 process.terminate()
                 if not process.waitForFinished(1000):
                     process.kill()
@@ -1507,19 +1572,22 @@ class Window(QMainWindow):
         project = self.project
         fit, background, recursive = self.fit.currentData(), self.background.text(), self.recursive.isChecked()
         allow_upscale = self.allow_upscale.isChecked()
-        project.caption_counter = self.local_counter
-
         if self.review_crops.isChecked():
             self.review_import_crops(project, paths, fit, background, recursive, allow_upscale)
             return
 
+        get_counter = self._import_caption_counter()
+
         def work(task):
             skipped = []
             imported = project.import_images(paths, fit, background, recursive,
-                                             allow_upscale=allow_upscale, on_skip=skipped.append)
+                                             allow_upscale=allow_upscale, on_skip=skipped.append,
+                                             get_caption_counter=get_counter)
             return imported, len(skipped)
 
-        self.run_task("Preparing clean PNG images…", work, self.finish_image_import, cancellable=False)
+        self.run_task("Preparing clean PNG images…", work,
+                      lambda result: self.finish_image_import(result, images_only=get_counter is None),
+                      cancellable=False)
 
     def review_import_crops(self, project, paths, fit, background, recursive, allow_upscale):
         self._pending_crop_review = None
@@ -1581,17 +1649,17 @@ class Window(QMainWindow):
         if not accepted:
             self.status.setText("Crop progress saved. Use Resume crops… to continue.")
             return
-        project.caption_counter = self.local_counter
+        get_counter = self._import_caption_counter()
 
         def work(task):
-            return import_approved(project, state)
+            return import_approved(project, state, get_caption_counter=get_counter)
 
         completed = False
         def done(result):
             nonlocal completed
             completed = True
             entries, updated = result
-            self.finish_image_import((entries, 0))
+            self.finish_image_import((entries, 0), images_only=get_counter is None)
             if has_remaining(updated):
                 self._pending_crop_review = project, updated
             self.update_resume_crops_button()
@@ -1697,7 +1765,7 @@ class Window(QMainWindow):
             lambda _: project.recrop_image(entry_id, crops[0], allow_upscale=recrop_allow_upscale),
             done, cancellable=False)
 
-    def finish_image_import(self, result, *, skipped_in_review=0):
+    def finish_image_import(self, result, *, skipped_in_review=0, images_only=False):
         imported, skipped = result
         if imported:
             self.refresh_images(imported[-1].id)
@@ -1705,7 +1773,7 @@ class Window(QMainWindow):
         message = f"Imported {count} image{'s' if count != 1 else ''}."
         if skipped:
             message += f" Skipped {skipped} requiring upscaling."
-        if count and self.local_counter is None:
+        if count and images_only:
             message += " Select a local SDXL model before import to load matching caption text."
         if skipped_in_review:
             message += f" Skipped {skipped_in_review} during crop review."
@@ -1715,6 +1783,7 @@ class Window(QMainWindow):
         return "tags" if self.caption_tabs.currentIndex() == 1 else "description"
 
     def update_caption_workflow(self):
+        self.caption_suggestions.dismissed.emit()
         manual = self.caption_workflow.currentData() == "manual"
         self.generate_tools.setVisible(not manual)
         self.manual_tools.setVisible(manual)
@@ -1725,7 +1794,6 @@ class Window(QMainWindow):
         ids = {item.data(Qt.ItemDataRole.UserRole) for item in self.images.selectedItems()}
         unlocked = {entry.id for entry in self.project.entries if not entry.caption_locked} if self.project else set()
         self._unlocked_selected_count = len(ids & unlocked)
-        self._unlocked_draft_count = len(unlocked)
         selected = self._unlocked_selected_count > 0
         ready = self.local_counter is not None
         for control in (self.gen_description_button, self.gen_tags_button, self.gen_both_button,
@@ -1742,18 +1810,18 @@ class Window(QMainWindow):
 
     def update_bulk_controls(self):
         section = self.active_section().title()
-        scope = self.bulk_scope.currentData()
         choice = self.bulk_operation.currentData()
+        self.bulk_text.setPlaceholderText(f"Text to apply to the bulk selection for {section}...")
         self.bulk_text.setVisible(choice != "clear")
         self.bulk_text.set_counter(self.local_counter)
         self.bulk_text.setReadOnly(self.project is None)
-        count = self._unlocked_draft_count if scope == "all" else self._unlocked_selected_count
-        verb = {"set": "Set", "prepend": "Prepend to", "append": "Append to", "empty": "Fill empty", "clear": "Clear"}[choice]
-        self.bulk_apply.setText(f"{verb} {section} ({count:,})")
-        self.bulk_apply.setEnabled(bool(self.local_counter and count and
+        count = self._unlocked_selected_count
+        verb = {"prepend": "Prepend to", "append": "Append to", "empty": "Fill empty", "clear": "Clear"}.get(choice)
+        self.bulk_apply.setText(f"{verb} {section} ({count:,})" if verb else "Apply")
+        self.bulk_apply.setEnabled(bool(verb and self.local_counter and count and
                                        (choice == "clear" or self.bulk_text.toPlainText().strip())))
 
-    def clear_selected_captions(self):
+    def clear_selected_captions(self, *, reset_bulk_text=False):
         if not self.project or self.task or self.process:
             return
         ids = {item.data(Qt.ItemDataRole.UserRole) for item in self.images.selectedItems()}
@@ -1761,51 +1829,54 @@ class Window(QMainWindow):
         if not selected:
             self.status.setText("Select unlocked captions to clear; locked captions are protected.")
             return
+        project = self.project
+        target = self.active_section()
         count = len(selected)
         answer = QMessageBox.question(
             self, "Clear selected captions",
-            f"Clear {self.active_section().title()} for {count} selected image(s)?",
+            f"Clear {target.title()} for {count} selected image(s)?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
-        if answer == QMessageBox.StandardButton.Yes and self.save_caption():
-            self.clear_draft_captions(self.project, selected)
+        if answer != QMessageBox.StandardButton.Yes or not self.save_caption():
+            return
 
-    def clear_draft_captions(self, project, image_ids):
         def done(changed):
+            if reset_bulk_text:
+                self.bulk_text.clear()
             self.reload_captions()
             self.status.setText(f"Cleared {changed} caption{'s' if changed != 1 else ''}.")
 
-        target = self.active_section()
-        self.run_task("Clearing selected captions…", lambda task: project.clear_captions(image_ids, target=target),
+        self.run_task("Clearing selected captions…", lambda task: project.clear_captions(selected, target=target),
                       done, cancellable=False)
 
     def bulk_caption(self):
-        if not self.project or self.task or self.process or self.local_counter is None:
+        if (not self.project or self.task or self.process or self.local_counter is None
+                or self.caption_workflow.currentData() != "manual"):
             return
-        if not self.save_caption():
+        choice = self.bulk_operation.currentData()
+        if choice == "clear":
+            self.clear_selected_captions(reset_bulk_text=True)
+            return
+        if choice not in ("prepend", "append", "empty") or not self.save_caption():
             return
         project = self.project
         selected = {item.data(Qt.ItemDataRole.UserRole) for item in self.images.selectedItems()}
-        all_images = self.bulk_scope.currentData() == "all"
-        ids = tuple(entry.id for entry in project.entries
-                    if not entry.caption_locked and (all_images or entry.id in selected))
+        ids = tuple(entry.id for entry in project.entries if entry.id in selected and not entry.caption_locked)
         if not ids:
             self.status.setText("No unlocked images in this selection.")
             return
         target = self.active_section()
-        choice = self.bulk_operation.currentData()
         text = self.bulk_text.toPlainText().strip()
-        if choice != "clear" and not text:
+        if not text:
             return
 
         def work(task):
-            if choice == "clear":
-                return project.clear_captions(ids, target=target)
             return project.apply_bulk_caption(text, prepend=choice == "prepend", only_empty=choice == "empty",
                                               append=choice == "append", image_ids=ids, target=target)
 
         def done(changed):
+            self.bulk_text.clear()
             self.reload_captions()
             self.status.setText(f"Updated {target.title()} for {changed} image(s).")
         self.run_task("Updating draft captions…", work, done, cancellable=False)
@@ -1856,7 +1927,6 @@ class Window(QMainWindow):
         if errors:
             self.error("\n".join(dict.fromkeys(errors)))
             return
-        counter = self.local_counter
         completed = False
 
         def work(task):
@@ -1885,9 +1955,7 @@ class Window(QMainWindow):
                         if getattr(result, "truncated", False):
                             reasons.append(f"{section.title()}: {getattr(result, 'reason', '') or 'Generation did not finish.'}")
                         if append:
-                            text = append_caption_to_fit(counter, existing, text)
-                        else:
-                            text = counter.truncate(text)
+                            text = append_generated_text(existing, text)
                         updates[section] = text
                     if task.cancel.is_set():
                         raise InterruptedError("Captioning cancelled; this unfinished pair was not saved.")
@@ -2400,6 +2468,7 @@ class Window(QMainWindow):
         self.save_settings()
         self.stop_tokens()
         self.checker.close()
+        self.caption_suggestions.refresh(None)
         event.accept()
 
 

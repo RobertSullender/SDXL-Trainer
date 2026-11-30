@@ -242,28 +242,6 @@ class TokenCounter:
         return ends[first_overflow - 1] if first_overflow else 0
 
 
-def append_caption_to_fit(counter: TokenCounter, existing: str, generated: str) -> str:
-    """Keep the existing body and append as many complete generated words as fit."""
-    addition = " ".join(generated.split()).lstrip(", ")
-    if not addition:
-        return existing
-    if not existing.strip():
-        return counter.truncate(addition)
-    existing_end = existing.rstrip()
-    prefix = existing_end + (" " if existing_end.endswith(",") else ", ")
-    if counter.count(prefix + addition).valid:
-        return prefix + addition
-    # Work forwards so even the last accepted word is checked with its comma
-    # and original context. At most one native window of words can fit.
-    fitted = existing
-    for word in re.finditer(r"\S+", addition):
-        candidate = prefix + addition[:word.end()].rstrip(",")
-        if not counter.count(candidate).valid:
-            break
-        fitted = candidate
-    return fitted
-
-
 def _can_end_unicode_prefix(text: str, offset: int) -> bool:
     if offset == len(text):
         return True

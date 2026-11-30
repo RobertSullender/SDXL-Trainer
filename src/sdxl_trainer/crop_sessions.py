@@ -124,7 +124,7 @@ def create_session(project, sources, fit: str, background: str, allow_upscale: b
     return state
 
 
-def import_approved(project, state: dict, selected_ids=None):
+def import_approved(project, state: dict, selected_ids=None, *, get_caption_counter=None):
     """Commit approved rows, then progress. Project markers repair an interrupted save."""
     _validate(project, state)
     saved = load_session(project)
@@ -149,7 +149,8 @@ def import_approved(project, state: dict, selected_ids=None):
                 raise ValueError(f"Approved crop requires upscaling: {crop.source.path.name}. Review it before importing.")
     review_ids = {crop.source.path.resolve(): row["id"] for crop, row in zip(crops, rows)}
     entries = project.import_approved_crops(crops, state["fit"], state["background"],
-                                             allow_upscale=state["allow_upscale"], review_ids=review_ids)
+                                            allow_upscale=state["allow_upscale"], review_ids=review_ids,
+                                            get_caption_counter=get_caption_counter)
     committed = {entry.crop_review_id for entry in entries}
     for row in state["rows"]:
         if row["id"] in committed:

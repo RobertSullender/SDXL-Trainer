@@ -20,11 +20,11 @@ If a review source changed or could not load, resolve its file problem and use *
 
 ## An imported image has blank caption fields
 
-Check the filename and headings. For `photo.png`, use a UTF-8 file named `photo.txt` in the same folder. Put `**Description**` and `**Tags**` on separate lines, each once, including both pairs of asterisks. Put each section's text below its heading. A missing or unrecognized TXT imports as two blank fields. Check whether the CLIP counters were ready when you imported. Once they are ready, you can paste wording into each field or use **Fill empty sections**. Re-cropping keeps the current draft caption.
+Check the filename and headings. For `photo.png`, use a UTF-8 file named `photo.txt` in the same folder. Put `**Description**` and `**Tags**` on separate lines, each once, including both pairs of asterisks. Put each section's text below its heading. A missing or unrecognized TXT imports as two blank fields. Images also start blank if you imported with no SDXL model selected. To fill an existing draft, select a model and paste the original wording into each field or use **Fill empty sections**. Re-cropping keeps the current draft caption.
 
 ## Token counts are unavailable
 
-Select the Diffusers base-model folder in **Training → Files**, then inspect the chosen training Python. The supported runtime needs Transformers 5 and tokenizers 0.22.2 plus both local tokenizer folders. The desktop imports the exact exported tokenizer backends without loading model weights. The caption editor opens for typing when both tokenizers are ready. Images imported before then start with blank caption fields.
+Select the Diffusers base-model folder in **Training → Files**, then inspect the chosen training Python in **Models & runtime**. The supported runtime needs Transformers 5 and tokenizers 0.22.2, and the model folder must contain both `tokenizer` and `tokenizer_2`. The caption editor opens for typing when both are ready. If loading fails during a paired import, correct the model or runtime and retry the files or folder. For a saved crop review, use **Resume crops…** and **Import approved images**.
 
 ## Caption model fails to load
 

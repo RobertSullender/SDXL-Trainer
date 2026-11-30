@@ -2,6 +2,20 @@
 
 The application is a development build. These checks establish implementation behavior, not real-model image quality or a 16 GB VRAM guarantee.
 
+## 0.1.57 caption editing, suggestions and locking
+
+The complete host suite passed **817 tests with 6 skipped**. Tests used disposable drafts for caption changes. Manual bulk checks covered selected and locked images, Fill empty with existing text, confirmation on every Clear, and retaining the bulk input after a cancellation or write failure.
+
+With the real SDXL tokenizers, deleting the space in “soft orange” took a sample Description from 77 to 78 tokens on both encoders. The counter turned red and the editor accepted further Backspaces. The overlong draft survived reopening. Canceling the lock warning preserved the text. Approving it shortened only the overlong section, and the resulting three-image bucket passed finalization and verification.
+
+Native Qt tests exercised Tab completion, editing accepted wording, Unicode cursor positions, undo and project switching. A separate 2,300-caption synthetic draft indexed in the background while the Qt event loop continued processing events. Its final entry was available for completion.
+
+## 0.1.56 first-import captions
+
+350 checks passed across caption parsing, token counting, dataset import, crop review, desktop workflows and packaging. The cold-start tests delayed the tokenizer response until a valid TXT had been read. They covered both file pickers with crop review on and off, plus rollback and retry after a tokenizer startup failure.
+
+A fresh desktop project imported four local JPG/TXT pairs while its real SDXL tokenizers were still starting. Both sections of every imported caption matched the source text. Each section counted 52 tokens on both CLIP-L and CLIP-G. The eight source files retained their original hashes.
+
 ## 0.1.54 dataset workflow
 
 On 2026-11-30 the full host suite passed **803 tests with 6 skipped** in 148.85 seconds. It exercised native Qt, local caption-server communication, CPU and CUDA training, checkpoints and adapter export. Full-size SDXL training was last measured in the 0.1.53 runs below.

@@ -10,6 +10,7 @@ from sdxl_trainer import dataset
 from sdxl_trainer.dataset import ApprovedCrop, DatasetProject, verify_finalized
 from sdxl_trainer.project_remove import remove_images
 from sdxl_trainer.tokens import TokenCounter
+from test_tokens import Tokenizer
 
 
 def make_project(tmp_path, count=3):
@@ -19,6 +20,7 @@ def make_project(tmp_path, count=3):
         image = Image.new("RGB", (1200, 900), (40 + index * 30, 80, 150))
         image.save(originals / f"Source-{index}.png")
     project = DatasetProject.create(tmp_path / "draft")
+    project.caption_counter = TokenCounter(Tokenizer(), Tokenizer())
     sources = project.scan_crop_sources([originals])
     project.import_images([originals])
     return project, sources
@@ -149,11 +151,49 @@ def test_lock_requires_two_nonblank_fields(tmp_path, description, tags):
     assert not DatasetProject.open(project.root).entries[0].caption_locked
 
 
-def test_lock_checks_presence_without_requiring_token_count(tmp_path):
+def test_lock_needs_exact_counts_and_explicit_trim_permission(tmp_path):
     project, _ = make_project(tmp_path, 1)
-    project.save_caption(1, paired("A " * 100, "T"))
-    project.set_caption_locked(1, True)
-    assert DatasetProject.open(project.root).entries[0].caption_locked
+    project.save_generated_bodies(1, {"description": "A " * 40, "tags": "T"}, "Description: Context full")
+    original = snapshot(project)
+    project.caption_counter = None
+    with pytest.raises(ValueError, match="Load both SDXL tokenizers"):
+        project.set_caption_locked(1, True)
+    project.caption_counter = TokenCounter(Tokenizer(), Tokenizer(2))
+    with pytest.raises(dataset.CaptionTrimRequired, match=r"CLIP-L 42/77 · CLIP-G 82/77"):
+        project.set_caption_locked(1, True)
+    assert snapshot(project) == original
+    project.set_caption_locked(1, True, approve_trim=True)
+    reopened = DatasetProject.open(project.root)
+    assert reopened.entries[0].caption_locked
+    assert reopened.entries[0].caption_incomplete_reason == "Description: Context full"
+    assert reopened.caption_body(1, "description").split() == ["A"] * 37
+    assert reopened.caption_body(1, "tags") == "T"
+
+
+@pytest.mark.parametrize("failure", ["stage", "metadata", "publish"])
+def test_lock_and_trim_roll_back_together(tmp_path, monkeypatch, failure):
+    project, _ = make_project(tmp_path, 1)
+    project.save_caption(1, paired("A " * 90, "T " * 120))
+    original = snapshot(project)
+    def fail(*args):
+        raise OSError("failed to save")
+    if failure == "stage":
+        monkeypatch.setattr(dataset, "_atomic_text", fail)
+    elif failure == "metadata":
+        monkeypatch.setattr(project, "save", fail)
+    else:
+        replace = dataset.os.replace
+        def fail_publishing(src, dst):
+            if Path(dst) == project.image_dir / "Img-1.txt":
+                assert DatasetProject.open(project.root).entries[0].caption_locked
+                fail()
+            return replace(src, dst)
+        monkeypatch.setattr(dataset.os, "replace", fail_publishing)
+    with pytest.raises(OSError, match="failed to save"):
+        project.set_caption_locked(1, True, approve_trim=True)
+    assert snapshot(project) == original
+    assert not project.entries[0].caption_locked
+    assert not list(project.root.glob(".lock-caption-*"))
 
 
 def test_all_locked_bulk_targets_are_a_noop_without_counter_or_file_changes(tmp_path):
@@ -198,10 +238,6 @@ def test_finalization_uses_locked_captions_but_excludes_draft_lock_metadata(tmp_
     project, _ = make_project(tmp_path, 1)
     project.save_caption(1, paired("A completed caption"))
     project.set_caption_locked(1, True)
-    class Tokenizer:
-        model_max_length = 77
-        def __call__(self, text, **kwargs):
-            return {"input_ids": [0, *range(len(text.split())), 1]}
     export = project.finalize(tmp_path / "finalized", TokenCounter(Tokenizer(), Tokenizer()))
     verify_finalized(export)
     assert (export / "Img-1.txt").read_text() == paired("A completed caption")
