@@ -51,9 +51,12 @@ def test_cpu_fp32_text_bf16_unet_multicaption_training_and_resume(tiny_sdxl_mode
     images=[]
     for index, color in enumerate(('purple','green')):
         image=tmp_path/f'{index}.png'; Image.new('RGB',(64,64),color).save(image); images.append(image)
-    project=dataset.DatasetProject.create(tmp_path/'project'); project.import_images(images)
-    project.save_caption(1,'a'); project.save_caption(2,' '.join(['a']*151))
-    finalized=project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
+    project=dataset.DatasetProject.create(tmp_path/'project')
+    project.caption_counter=TokenCounter.from_model(tiny_sdxl_model)
+    project.import_images(images)
+    for entry in project.entries:
+        project.save_generated_bodies(entry.id, {'description':'a','tags':' '.join(['a']*75)})
+    finalized=project.finalize_in_project(project.caption_counter)
 
     originals = {}
     for name, cls in (('text_encoder',CLIPTextModel), ('text_encoder_2',CLIPTextModelWithProjection)):
@@ -82,7 +85,7 @@ def test_cpu_fp32_text_bf16_unet_multicaption_training_and_resume(tiny_sdxl_mode
             return result
         monkeypatch.setattr(cls,'forward',capture_forward)
 
-    values=dict(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),mode=mode,
+    values=dict(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),mode=mode,caption_policy='both',
         model_precision='bf16',precision='bf16',cpu_text_precision='fp32',vae_precision='fp32',
         train_text_encoder=True,device='cpu',optimizer='adamw_disk',optimizer_update_device='cpu',
         optimizer_gradient_storage='disk',batch_size=2,gradient_accumulation_steps=1,max_steps=2,
@@ -138,9 +141,12 @@ def test_cuda_mixed_precision_unet_and_fp32_cpu_text(tiny_sdxl_model, tmp_path, 
     files=[]
     for index,color in enumerate(('purple','green')):
         image=tmp_path/f'{index}.png';Image.new('RGB',(64,64),color).save(image);files.append(image)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images(files)
-    project.save_caption(1,'a');project.save_caption(2,' '.join(['a']*151))
-    finalized=project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
+    project=dataset.DatasetProject.create(tmp_path/'project')
+    project.caption_counter=TokenCounter.from_model(tiny_sdxl_model)
+    project.import_images(files)
+    for entry in project.entries:
+        project.save_generated_bodies(entry.id, {'description':'a','tags':' '.join(['a']*75)})
+    finalized=project.finalize_in_project(project.caption_counter)
     initial={}
     for name,cls in (('text_encoder',CLIPTextModel),('text_encoder_2',CLIPTextModelWithProjection)):
         initial[name]=cls.from_pretrained(str(tiny_sdxl_model/name),local_files_only=True).state_dict()
@@ -155,7 +161,7 @@ def test_cuda_mixed_precision_unet_and_fp32_cpu_text(tiny_sdxl_model, tmp_path, 
         return result
     monkeypatch.setattr(UNet2DConditionModel,'forward',capture)
     run=tmp_path/'run'
-    config=legacy_training_config(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),output_dir=str(run),mode=mode,
+    config=legacy_training_config(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),output_dir=str(run),mode=mode,caption_policy='both',
         model_precision=precision,precision=precision,cpu_text_precision='fp32',vae_precision='fp32',
         train_text_encoder=True,device='cuda',component_offload='text_encoders_cpu',optimizer='adamw_disk',
         optimizer_update_device='cpu',optimizer_gradient_storage='disk',batch_size=2,gradient_accumulation_steps=1,

@@ -13,6 +13,75 @@ import unicodedata
 _COMMAS = ",，、"
 _WORD_SPAN = re.compile(rf"[^\s{_COMMAS}]+")
 _COMMA_BOUNDARY_SLACK = 8
+TOKENIZER_ENGINE_VERSION = "0.22.2"
+TOKENIZER_DESCRIPTOR_VERSION = 1
+
+
+class PortableCLIPTokenizer:
+    """The same serialized Rust tokenizer in the GUI and training worker.
+
+    No Transformers, Torch, model weights or network are needed to count text.
+    The optional tensor conversion imports Torch only when explicitly requested
+    by a training caller.
+    """
+
+    model_max_length = 77
+
+    def __init__(self, descriptor: dict[str, Any]):
+        try:
+            import tokenizers
+        except ImportError as exc:
+            raise RuntimeError("The bundled exact caption tokenizer is unavailable. Reinstall SDXL-Trainer.") from exc
+        if tokenizers.__version__ != TOKENIZER_ENGINE_VERSION:
+            raise RuntimeError(f"Exact caption editing requires tokenizers {TOKENIZER_ENGINE_VERSION}; found {tokenizers.__version__}.")
+        if not isinstance(descriptor, dict) or not isinstance(descriptor.get("backend"), str):
+            raise ValueError("Invalid serialized CLIP tokenizer.")
+        self._tokenizer = tokenizers.Tokenizer.from_str(descriptor["backend"])
+        self._tokenizer.no_padding()
+        self._tokenizer.no_truncation()
+        self.bos_token_id = descriptor.get("bos_token_id")
+        self.eos_token_id = descriptor.get("eos_token_id")
+        self.pad_token_id = descriptor.get("pad_token_id")
+        if any(type(value) is not int or value < 0
+               for value in (self.bos_token_id, self.eos_token_id, self.pad_token_id)):
+            raise ValueError("CLIP tokenizer must define valid BOS/EOS/padding IDs.")
+        if self._tokenizer.encode("", add_special_tokens=True).ids != [self.bos_token_id, self.eos_token_id]:
+            raise ValueError("Serialized CLIP tokenizer does not add the expected BOS/EOS pair.")
+        self.bos_token = self._tokenizer.id_to_token(self.bos_token_id)
+        self.eos_token = self._tokenizer.id_to_token(self.eos_token_id)
+        self.pad_token = self._tokenizer.id_to_token(self.pad_token_id)
+
+    def to_descriptor(self) -> dict[str, Any]:
+        return {"backend": self._tokenizer.to_str(), "bos_token_id": self.bos_token_id,
+                "eos_token_id": self.eos_token_id, "pad_token_id": self.pad_token_id}
+
+    def __call__(self, text: str, *, add_special_tokens: bool = True,
+                 truncation: bool = False, padding: bool | str = False,
+                 max_length: int | None = None, return_tensors: str | None = None,
+                 **_ignored):
+        if not isinstance(text, str):
+            raise TypeError("Caption must be text.")
+        ids = self._tokenizer.encode(text, add_special_tokens=add_special_tokens).ids
+        limit = self.model_max_length if max_length is None else max_length
+        if truncation and len(ids) > limit:
+            # Strict caption paths never request truncation. Supporting this
+            # familiar call shape is useful only for tokenizer parity checks.
+            ids = ids[:limit]
+            if add_special_tokens and ids:
+                ids[-1] = self.eos_token_id
+        if padding == "max_length":
+            if len(ids) > limit:
+                raise ValueError("Caption exceeds the requested tokenizer window.")
+            ids += [self.pad_token_id] * (limit - len(ids))
+        if return_tensors is not None:
+            if return_tensors != "pt":
+                raise ValueError("Only PyTorch tokenizer tensors are supported.")
+            import torch
+            ids = torch.tensor([ids], dtype=torch.long)
+        return {"input_ids": ids}
+
+    def decode(self, ids, **_ignored):
+        return self._tokenizer.decode(list(ids), skip_special_tokens=False)
 
 
 @dataclass(frozen=True)
@@ -52,10 +121,10 @@ def tokenizer_fingerprint(directory: Path) -> str:
 
 
 class TokenCounter:
-    """Counts include BOS and EOS. Long captions are never silently truncated.
+    """Count the full text, including BOS and EOS, with both SDXL tokenizers.
 
-    Injecting tokenizers is useful for tests; the app uses ``from_model`` only.
-    The training worker must use the same tokenizer assets and max_length.
+    Use truncate() when preparing a body that must fit one training window.
+    The editor and training worker use the same tokenizer descriptors.
     """
 
     def __init__(self, tokenizer_one: Any, tokenizer_two: Any, *,
@@ -85,8 +154,43 @@ class TokenCounter:
             "special_tokens_included": True,
             "tokenizer_sha256": tokenizer_fingerprint(paths[0]),
             "tokenizer_2_sha256": tokenizer_fingerprint(paths[1]),
+            "tokenizer_engine": "tokenizers",
+            "tokenizer_engine_version": TOKENIZER_ENGINE_VERSION,
         }
-        return cls(*tokenizers, metadata=metadata)
+        result = cls(*tokenizers, metadata=metadata)
+        # Training also uses these portable backends rather than a separate
+        # Python preprocessing path, making live editor limits authoritative.
+        return cls.from_descriptor(result.to_descriptor())
+
+    def to_descriptor(self) -> dict[str, Any]:
+        """Export tokenizer assets only, never model weights or source paths."""
+        descriptors = []
+        for tokenizer in (self.tokenizer_one, self.tokenizer_two):
+            if isinstance(tokenizer, PortableCLIPTokenizer):
+                descriptor = tokenizer.to_descriptor()
+            else:
+                backend = getattr(tokenizer, "backend_tokenizer", None)
+                if backend is None:
+                    backend = getattr(tokenizer, "_tokenizer", None)
+                if not hasattr(backend, "to_str"):
+                    raise ValueError("Configured runtime cannot export exact tokenizer backends. Use the supported local runtime.")
+                descriptor = {"backend": backend.to_str(), "bos_token_id": tokenizer.bos_token_id,
+                              "eos_token_id": tokenizer.eos_token_id, "pad_token_id": tokenizer.pad_token_id}
+            descriptors.append(descriptor)
+        return {"version": TOKENIZER_DESCRIPTOR_VERSION, "engine_version": TOKENIZER_ENGINE_VERSION,
+                "max_length": 77, "metadata": dict(self.metadata), "tokenizers": descriptors}
+
+    @classmethod
+    def from_descriptor(cls, descriptor: dict[str, Any]) -> "TokenCounter":
+        if (not isinstance(descriptor, dict) or descriptor.get("version") != TOKENIZER_DESCRIPTOR_VERSION
+                or descriptor.get("engine_version") != TOKENIZER_ENGINE_VERSION
+                or descriptor.get("max_length") != 77
+                or not isinstance(descriptor.get("tokenizers"), list)
+                or len(descriptor["tokenizers"]) != 2
+                or not isinstance(descriptor.get("metadata"), dict)):
+            raise ValueError("Invalid or incompatible exact-tokenizer descriptor.")
+        tokenizers = [PortableCLIPTokenizer(value) for value in descriptor["tokenizers"]]
+        return cls(*tokenizers, metadata=dict(descriptor["metadata"]))
 
     def count(self, text: str) -> TokenCounts:
         if not isinstance(text, str):
@@ -136,6 +240,28 @@ class TokenCounter:
     def _fitting_prefix_end(self, text: str, ends: list[int]) -> int:
         first_overflow = bisect_left(ends, True, key=lambda end: not self.count(text[:end]).valid)
         return ends[first_overflow - 1] if first_overflow else 0
+
+
+def append_caption_to_fit(counter: TokenCounter, existing: str, generated: str) -> str:
+    """Keep the existing body and append as many complete generated words as fit."""
+    addition = " ".join(generated.split()).lstrip(", ")
+    if not addition:
+        return existing
+    if not existing.strip():
+        return counter.truncate(addition)
+    existing_end = existing.rstrip()
+    prefix = existing_end + (" " if existing_end.endswith(",") else ", ")
+    if counter.count(prefix + addition).valid:
+        return prefix + addition
+    # Work forwards so even the last accepted word is checked with its comma
+    # and original context. At most one native window of words can fit.
+    fitted = existing
+    for word in re.finditer(r"\S+", addition):
+        candidate = prefix + addition[:word.end()].rstrip(",")
+        if not counter.count(candidate).valid:
+            break
+        fitted = candidate
+    return fitted
 
 
 def _can_end_unicode_prefix(text: str, offset: int) -> bool:

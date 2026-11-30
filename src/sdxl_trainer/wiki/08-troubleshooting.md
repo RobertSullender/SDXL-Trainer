@@ -1,8 +1,30 @@
 # Troubleshooting
 
+## A caption is read-only or re-crop is disabled
+
+Select one image for **Re-crop Image** and clear **Lock Editing** if its captions are locked. Locking becomes available once both fields contain text. Typing and bulk edits also require exact CLIP counts. Select the local SDXL model and a compatible runtime if those counts are missing.
+
+## Resume a crop review
+
+Open the same project and click **Resume crops…**. Crop review progress is stored in `crop-review.json` inside that project. Keep the original files at their saved locations; a missing or changed file needs another review. Use **Save progress** or **Save and close** before taking a break, and resolve any save error while the reviewer remains open.
+
+To reduce a long review list, approve a finished subset and choose **Import approved images**. Pending images can stay in the review for later. Imported items leave the remaining list and are tracked to avoid duplicate import after interruption.
+
+## A crop needs correction
+
+Use **Enlarge crop…** while reviewing for a larger interactive view. Use **Zoom → Source pixels** for original-pixel detail, or choose 150%, 200%, or 400% and pan with the scrollbars. Adjust **Display backdrop** to contrast the image edges, and use **Reset backdrop** to return to the default dark gray. Zoom and backdrop changes do not change image pixels or padding color.
+
+Use **Re-crop Image** in the upper-right corner of the image preview to correct the pixels. The numbered draft caption keeps your Description and Tags, even if the source TXT has changed. Review the wording against the new crop.
+
+If a review source changed or could not load, resolve its file problem and use **Reload source**. Only that image's crop and bucket reset, and it becomes pending for another approval. When re-cropping a draft image, a missing original can be located through the file browser; opening a changed recorded original requires confirmation.
+
+## An imported image has blank caption fields
+
+Check the filename and headings. For `photo.png`, use a UTF-8 file named `photo.txt` in the same folder. Put `**Description**` and `**Tags**` on separate lines, each once, including both pairs of asterisks. Put each section's text below its heading. A missing or unrecognized TXT imports as two blank fields. Check whether the CLIP counters were ready when you imported. Once they are ready, you can paste wording into each field or use **Fill empty sections**. Re-cropping keeps the current draft caption.
+
 ## Token counts are unavailable
 
-Select the Diffusers base-model folder in **Training → Files**, then inspect the chosen training Python. It needs Transformers and both local tokenizer folders. The application refuses approximate counts. Finalization needs this runtime even if captions were written manually.
+Select the Diffusers base-model folder in **Training → Files**, then inspect the chosen training Python. The supported runtime needs Transformers 5 and tokenizers 0.22.2 plus both local tokenizer folders. The desktop imports the exact exported tokenizer backends without loading model weights. The caption editor opens for typing when both tokenizers are ready. Images imported before then start with blank caption fields.
 
 ## Caption model fails to load
 
@@ -12,7 +34,7 @@ The pinned engine is bundled with the installed package. Development source runs
 
 ## Caption generation ends early
 
-The app automatically continues a response that reaches its per-response token limit, up to the configured continuation count. If it cannot finish, the available caption is saved and the warning identifies affected images. Review or complete those captions; raise **Maximum tokens**, **Maximum continuations**, or **Context size** as appropriate. Disable thinking if the model returns unfinished reasoning without a usable caption. The context also contains the image and previous responses. A fluent caption can still be inaccurate; review it against the preview.
+The app automatically continues a response that reaches its per-response token limit, up to the configured continuation count. If Qwen returns unfinished caption text, the app can save it with a warning. Edit or regenerate the indicated section before finalizing. If **Gen-Both** fails or is cancelled between its two requests, that image keeps its previous pair. You can increase **Maximum tokens**, **Maximum continuations** or **Context size** to give Qwen more room to finish. Disable thinking if the model returns unfinished reasoning without a usable caption. The context also contains the image and previous responses. A fluent caption can still be inaccurate; review it against the preview.
 
 ## Spelling is unavailable
 
@@ -40,7 +62,7 @@ Fast full-training defaults use paged 8-bit AdamW and require bitsandbytes. Fast
 
 ## Training spends time preparing caches
 
-Fast defaults prepare frozen VAE and text caches before optimizer steps. With a large dataset, that first preparation pass can take time even while the optimizer step counter is zero. Read the preparation status and progress rather than treating it as a hung first step. Long captions still use all their CLIP windows by default and take more encoding time than short captions.
+Fast defaults prepare frozen VAE and text caches before optimizer steps. Initial preparation can take time with a large dataset. Read preparation progress while the optimizer-step counter is zero. Alternate prepares both caption bodies; Both reuses their individual embeddings. Image and VAE preparation remain once per image.
 
 Subsequent steps use validated local cache files and bounded RAM entries. If disk reads remain frequent, compare the cache RAM limits with available system RAM; do not increase them until the rest of the process has headroom. Training the text encoders or VAE bypasses its corresponding cache and adds repeated computation. **Frozen VAE cache sampling → posterior** also draws fresh latent noise on each visit; **sample** reuses one deterministic latent per image.
 
@@ -54,7 +76,7 @@ Later manual changes are kept. Use **Fast training defaults** to reapply the per
 
 Read the worker log. Preflight is a lower-bound estimate, not a guarantee. Check free disk, VRAM, and RAM. Use the memory controls described in [Memory and optimizer](06-memory-and-optimizer.md). Prefer a short validation run to guessing at a long run's peak usage.
 
-Fast defaults keep saved activations on GPU for speed. Enable **Offload saved activations** to reduce VRAM pressure at the cost of CPU transfers and RAM. Keep micro batch 1 and gradient checkpointing. Full-caption chunking can still need substantial activation memory. Smaller cache RAM limits reduce CPU RAM pressure; they do not shorten the caption or lower image resolution.
+Fast defaults keep saved activations on GPU for speed. Enable **Offload saved activations** to trade GPU memory for CPU transfers and RAM. Start with micro batch 1 and gradient checkpointing. Both uses two caption windows and can need more conditioning memory than the other modes. Smaller cache RAM limits reduce CPU RAM pressure without changing caption content or resolution.
 
 Paged AdamW cannot use trainable CPU components or staged UNet/VAE training. If you enable both text encoders and the VAE and need component offload, select **Disk AdamW** with the appropriate CPU/staged placement. Paged optimizer states can move to system RAM, but model weights and gradients still occupy GPU memory. BF16 weights do not guarantee that every all-component workload fits.
 
@@ -62,7 +84,7 @@ If the VAE produces non-finite latents, check **VAE weight and compute precision
 
 ## A caption's later details seem unused
 
-Check **Training caption context**. **Chunked** is the default, including the fast profile, and includes every caption token in multiple CLIP windows. Optional **native** uses only the first 75 content tokens per tokenizer during training. Both choices preserve the full saved text and the editor's exact complete token counts. Changing this policy requires a new run; it cannot change an existing checkpoint's conditioning history.
+Check **Caption mode**. Description Only and Tags Only deliberately use one body. Alternate changes body on successive visits; a run that does not reach the second visit cannot expose both for every image. Both supplies both bodies together as separate windows, with Description supplying the pooled summary. The worker rejects oversized sections rather than discarding their endings. A changed caption policy requires a new run.
 
 ## Downloads are interrupted
 

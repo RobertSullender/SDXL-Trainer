@@ -261,17 +261,14 @@ class FrozenSampleCache:
 class FrozenTextCache:
     """Frozen SDXL conditioning keyed by caption and its complete encode policy."""
 
-    def __init__(self, directory, model_fingerprint, *, caption_mode, precision,
+    def __init__(self, directory, model_fingerprint, *, precision,
                  encoding_policy, memory_limit_bytes=1024 * 1024 * 1024,
                  prompt_width=2048, pooled_width=1280):
-        if caption_mode not in {"native", "chunked"}:
-            raise ValueError("Caption mode must be native or chunked.")
         if not isinstance(encoding_policy, str) or not encoding_policy:
             raise ValueError("Frozen text encoding policy must be a nonempty string.")
         if any(type(value) is not int or value <= 0 for value in (prompt_width, pooled_width)):
             raise ValueError("SDXL text embedding widths must be positive integers.")
         self.model_fingerprint = str(model_fingerprint)
-        self.caption_mode = caption_mode
         self.precision = _precision(precision)
         self.encoding_policy = encoding_policy
         self.prompt_width = prompt_width
@@ -296,8 +293,8 @@ class FrozenTextCache:
     def _identity(self, caption):
         if not isinstance(caption, str):
             raise ValueError("A frozen caption must be text.")
-        return _key({"version": 1, "mode": "frozen-text", "model": self.model_fingerprint,
-                     "caption": caption, "caption_mode": self.caption_mode,
+        return _key({"version": 2, "mode": "strict-frozen-body", "model": self.model_fingerprint,
+                     "caption": caption,
                      "precision": self.precision, "encoding_policy": self.encoding_policy,
                      "prompt_width": self.prompt_width, "pooled_width": self.pooled_width})
 
@@ -310,8 +307,7 @@ class FrozenTextCache:
             raise ValueError("Frozen text cache must contain prompt and pooled tensors.")
         prompt, pooled = tensors["prompt"], tensors["pooled"]
         if (prompt.ndim != 3 or prompt.shape[0] != 1 or prompt.shape[2] != self.prompt_width
-                or prompt.shape[1] <= 0 or prompt.shape[1] % 77
-                or (self.caption_mode == "native" and prompt.shape[1] != 77)
+                or prompt.shape[1] != 77
                 or tuple(pooled.shape) != (1, self.pooled_width)):
             raise ValueError("Frozen text embedding shape does not match the SDXL caption policy.")
         if any(tensor.device.type != "cpu" or tensor.dtype != _torch_dtype(self.precision) for tensor in tensors.values()):

@@ -44,6 +44,8 @@ Img-[0-9]*.png
 Img-[0-9]*.txt
 project.json
 caption-prompts.json
+crop-review.json
+caption-references.sqlite3*
 training-settings.json
 **/finalized/
 **/runs/

@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.1.55
+
+- Stack **Remove Image** above **Re-crop Image** in the upper-right corner of the Dataset preview.
+
+## 0.1.54
+
+- Use one Description and Tags pair for every image and select the caption policy at training time.
+- Import usable images even with missing or malformed captions, and preserve both caption fields during re-crop.
+- Add direct section generation, comma-separated append, inline manual bulk editing and preview actions.
+- Enable crop review by default, require both fields for locking and finalization, and support smaller tiled windows.
+
+## 0.1.53
+
+- Replace arbitrary long-caption chunking and native truncation with Standard, Description Only, Tags Only, Alternate Description & Tags, and Both Description & Tags (separate windows).
+- Limit every populated caption body to 77 tokens including BOS/EOS on both SDXL tokenizers. Add separate Description/Tags fields and immediate exact input limits using the small bundled tokenizers 0.22.2 engine.
+- Keep one project-wide caption policy shared between LoRA and Full Fine-Tune. New projects start in Standard; performance defaults and training resets preserve the chosen policy.
+- Parse and serialize canonical section headings, trim imported bodies with a report, map plain text to a section, and validate required sections before finalization or model loading.
+- Make generation, refinement, clearing, trimming, bulk edits and generated prepend/append section-aware. Trim the final combined body; preserve untargeted bodies, their incomplete-generation warnings, and caption locks.
+- Add project-specific Standard, Description and Tags prompt presets. Generate requested pairs through two targeted Qwen requests and commit each pair atomically. Caption trimming is mandatory; remove its old optional checkbox.
+- Alternate deterministically on successive image visits, including accumulation, resume and numerical retries. Both uses two independent windows with Description-first pooled conditioning and one image loss.
+- Version strict conditioning and reject old chunked/native checkpoint resumes instead of silently changing their meaning. Keep completed Diffusers and ComfyUI/Diffusers LoRA output formats.
+- Normalize Transformers 5 CLIP-L LoRA names to the canonical `text_model` prefix required by ComfyUI SDXL aliases.
+- Update the README, offline wiki, installer dependency/license notices and validation record. Preserve source images, models and projects during application updates.
+
+## 0.1.52
+
+- Add a per-image **Lock caption** control that saves finished captions as read-only in the project.
+- Skip locked captions during generation, refinement, clearing, trimming, and bulk edits. Unlock the caption before re-cropping its image.
+
+## 0.1.51
+
+- Add independent, fully editable Refine system and user prompts, saved with each project. Refinement no longer appends hidden captioning instructions.
+- Add individual and paired Refine prompt resets, with offline spelling suggestions for all four prompt fields. Normal captioning prompts remain independent.
+
+## 0.1.50
+
+- Re-import a matching source TXT caption when re-cropping a draft image, including when its prepared pixels are unchanged. Keep the numbered draft filename and preserve the original pair.
+- Reject invalid source captions before replacing the draft image or text. Without a source TXT, retain the existing caption behavior for changed and unchanged pixels.
+
+## 0.1.49
+
+- Remove experimental Tor web lookup and its captioning controls. Existing project data remains in place.
+- Save and resume crop reviews, import approved images before the whole folder is reviewed, and shorten the remaining review list after import.
+- Add a larger interactive crop editor with an adjustable gray display backdrop and reset.
+- Re-crop draft images from their originals; changed pixels clear the draft caption while finalized exports are preserved.
+
+## 0.1.48
+
+- Add experimental, project-specific **Tor lookup** for captioning and refinement. It starts off, verifies Tor before loading the model, and uses bounded text-only search/read tools with approved source domains.
+- Add Wikipedia reference search, optional Bing/DuckDuckGo providers, a known reference URL, and separate lookup context/timeout/tool limits. Unavailable references stop the affected caption without replacing it.
+- Add **Sources…** and private local reference records, excluded from Git and dataset exports. Images remain local; written names are retained as source context without identifying people from appearance.
+
+## 0.1.47
+
+- Gray out **Refine selected captions** in prepend and append modes, and block refinement until **Replace existing** is selected.
+
+## 0.1.46
+
+- Separate generated descriptions from existing caption text with a blank line in prepend and append modes.
+
+## 0.1.45
+
+- Add **Generated captions** choices to replace, prepend, or append the image description while preserving existing website tags.
+- Remember caption placement per project and keep the Dataset dropdown synchronized with **Caption settings**. Automatic 77-token trimming applies only to the generated portion when preserving existing text.
+
+## 0.1.44
+
+- Import matching UTF-8 TXT captions alongside their images under the established numbered names.
+- Add **Refine selected captions** to revise existing text against the processed images, retain supplied model/channel context, and clean scraper field labels using the project's caption settings.
+- Add experimental **Suggest watermark crops** for selected source images in crop review, using one local model load per batch. Each image gets its own smallest-necessary edge trim. Optional **Auto-approve suggestions** starts off.
+
 ## 0.1.43
 
 - Load folder preview thumbnails as you scroll through all supported images in the folder.

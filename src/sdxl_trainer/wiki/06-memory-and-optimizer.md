@@ -12,7 +12,7 @@ Full training of all components on 16 GB is experimental. Without component offl
 
 Fast defaults train the UNet with BF16 weights/forward and freeze both text encoders and the FP32 VAE. Frozen caches are prepared on GPU before trainable components are placed there, then the frozen models move off GPU. Saved activations stay on GPU by default to avoid repeated CPU transfers; gradient checkpointing remains enabled. Enable **Offload saved activations** when memory pressure justifies the transfer cost.
 
-Complete-caption chunking remains the default, including the fast profile. Verbose captions can occupy many native CLIP windows and still increase UNet activation memory and time. Optional **native** caption context reduces conditioning to the first 75 content tokens per tokenizer without editing caption files. It is an explicit content tradeoff, not an automatic response to memory pressure.
+Select the caption mode on the Training tab. Performance defaults preserve that selection. Description Only, Tags Only and Alternate use one 77-position window per image visit. Both uses two independently encoded windows, for 154 positions, so its text-dependent attention work can cost more. No mode accepts an oversized caption body or silently truncates during training. Shorter conditioning does not guarantee a particular total speedup or visual quality.
 
 The fast full optimizer is paged 8-bit AdamW, while fast LoRA uses ordinary AdamW with fused CUDA updates. Neither configuration guarantees a 16 GB fit. FP32 weights, Disk AdamW with FP32 moments/masters, trainable text encoders/VAE, CPU activation offload, and every component-placement option remain available.
 

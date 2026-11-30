@@ -1,6 +1,7 @@
 """Serializable training controls. Importing this module never imports the ML runtime."""
 from __future__ import annotations
 from dataclasses import asdict, dataclass, field
+import hashlib
 from pathlib import Path
 import importlib.util
 import json
@@ -8,9 +9,12 @@ import math
 import re
 import shutil
 
+from ..caption_policy import LABELS, POLICY_VERSION, parse_caption, validate_caption
+
 CPU_TEXT_OFFLOAD = frozenset({"text_encoders_cpu", "text_and_vae_cpu", "text_cpu_staged_unet"})
 STAGED_UNET_OFFLOAD = frozenset({"text_cpu_staged_unet", "stage_unet_gpu_text"})
 DEFAULT_UNET_LEARNING_RATES = {"lora": 1e-4, "full": 1e-6}
+CAPTION_ENCODING_VERSION = "sdxl-strict-body77-description-pooled-v2"
 _CHECKPOINT_STEP = re.compile(r"step-([0-9]+)")
 
 # Recipes/checkpoints written before the fast profile must retain their original
@@ -18,7 +22,7 @@ _CHECKPOINT_STEP = re.compile(r"step-([0-9]+)")
 LEGACY_TRAINING_FIELDS = {
     "model_precision": "fp32", "optimizer": "adamw_disk", "paged_cuda_override": "",
     "cpu_offload_saved_tensors": True, "vae_cache_ram_mib": 128,
-    "caption_mode": "chunked", "frozen_vae_cache_mode": "posterior",
+    "frozen_vae_cache_mode": "posterior",
     "precompute_frozen_cache": False, "frozen_text_cache_ram_mib": 0,
     "allow_tf32": False, "tf32_policy": "legacy", "adamw_fused": False,
 }
@@ -36,7 +40,7 @@ def fast_training_settings(mode="lora"):
         "cache_frozen_text": True, "cache_frozen_vae": True,
         "frozen_vae_cache_mode": "sample", "precompute_frozen_cache": True,
         "frozen_text_cache_ram_mib": 4096, "vae_cache_ram_mib": 1024,
-        "caption_mode": "chunked", "allow_tf32": True, "tf32_policy": "explicit",
+        "allow_tf32": True, "tf32_policy": "explicit",
     }
 
 
@@ -121,12 +125,12 @@ class TrainingConfig:
     cpu_offload_saved_tensors: bool = knob(False, "Offload saved activations", "Store backward tensors in system RAM. Reduces GPU memory; increases transfers and host RAM. Fast defaults keep activations on GPU.", "Memory")
     allow_tf32: bool = knob(True, "Allow TF32 acceleration", "Allow NVIDIA TF32 matmul and cuDNN acceleration when forward precision is bf16 or fp16. FP32 forward always disables TF32. This can change numerical results; the worker restores its previous backend settings when finished.", "Memory")
     tf32_policy: str = knob("explicit", "TF32 compatibility policy", "Explicit applies the TF32 acceleration checkbox and disables TF32 for FP32 forward. Legacy preserves the runtime's historical matmul/cuDNN defaults for old recipes and checkpoints, ignoring the checkbox; old GPU kernels need not be bitwise identical across library versions.", "Memory", choices=["explicit", "legacy"])
-    caption_mode: str = knob("chunked", "Training caption context", "Chunked uses every caption token in multiple 77-position windows and remains the fast default. Optional native mode uses only the first 75 content tokens per CLIP. Caption files and captioning prompts remain complete in both modes.", "Memory", choices=["chunked", "native"])
-    cache_frozen_text: bool = knob(True, "Cache frozen text embeddings", "Cache one caption's embeddings on disk when both text encoders are frozen.", "Memory")
+    caption_policy: str = knob("description", "Caption mode", "Choose which parts of each finalized caption to train. Description Only or Tags Only uses one section per image. Alternate switches between Description and Tags on each visit. Both encodes them as separate windows and uses Description for the pooled summary.", choices=list(LABELS))
+    cache_frozen_text: bool = knob(True, "Cache frozen text embeddings", "Cache each validated caption body's native-window embeddings when both text encoders are frozen. Both and Alternate reuse separate Description and Tags body caches.", "Memory")
     cache_frozen_vae: bool = knob(True, "Cache frozen VAE", "Cache one sampled latent or posterior parameters, according to the sampling choice below. Bypassed when training the VAE. Fresh-posterior caching requires fp32 VAE compute; sampled-latent caching also supports explicitly selected reduced VAE precision.", "Memory")
     frozen_vae_cache_mode: str = knob("sample", "Frozen VAE cache sampling", "Sample caches one deterministic sampled latent per image, like Artificial-It, for speed. Posterior retains fp32 means/log-variances and draws a fresh latent each visit. Training the VAE bypasses both. Fixed samples change training randomness.", "Memory", choices=["sample", "posterior"])
     precompute_frozen_cache: bool = knob(True, "Prepare frozen caches before training", "Encode frozen images and captions on the GPU before placing trainable components there. Subsequent steps use cached tensors. CPU mode prepares on CPU. Disable for the previous lazy CPU encoding path. Trainable components are never cached.", "Memory")
-    frozen_text_cache_ram_mib: int = knob(4096, "Frozen text cache RAM limit (MiB)", "Bounded CPU RAM for validated text embeddings. The fast default reserves at most 4 GiB for complete-caption conditioning; memory is allocated only as used. Zero reads the disk cache on every visit.", "Memory", min=0, max=8192)
+    frozen_text_cache_ram_mib: int = knob(4096, "Frozen text cache RAM limit (MiB)", "Bounded CPU RAM for validated caption-body embeddings. The fast default reserves at most 4 GiB; memory is allocated only as used. Zero reads the disk cache on every visit.", "Memory", min=0, max=8192)
     vae_cache_ram_mib: int = knob(1024, "Frozen VAE cache RAM limit (MiB)", "Bounded CPU RAM for cached sampled latents or posterior parameters. Zero keeps only disk caching. The sampling mode above determines whether latents are reused or sampled afresh.", "Memory", min=0, max=8192)
     profile_phases: bool = knob(True, "Show phase timings", "Measure data, VAE, text, UNet, and optimizer time for each step. GPU timing synchronizes once at the step boundary.", "Monitoring")
     monitor_gpu: bool = knob(True, "Monitor NVIDIA GPU", "Sample GPU utilization and memory locally during training. Disable if monitoring is unavailable or unnecessary.", "Monitoring")
@@ -148,6 +152,10 @@ class TrainingConfig:
     def from_dict(cls, value):
         if not isinstance(value, dict):
             raise ValueError("Training configuration must be a JSON object.")
+        if "caption_mode" in value:
+            raise ValueError("This recipe uses the removed chunked/native caption pipeline. Finalize both caption sections and choose a training caption mode.")
+        if value.get("caption_policy") == "standard":
+            raise ValueError("This run or recipe uses the retired Standard caption format. Finalize a Description and Tags dataset and choose a training caption mode for a new run.")
         unknown = set(value) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Unknown training controls: {', '.join(sorted(unknown))}")
@@ -306,7 +314,55 @@ def output_safety_errors(config: TrainingConfig):
     return errors
 
 
-def preflight(config: TrainingConfig, check_runtime=False):
+def _check_training_caption_format(manifest):
+    if manifest.get("caption_policy_version") != POLICY_VERSION or manifest.get("caption_format") != "structured":
+        raise ValueError("Training requires a finalized dataset with Description and Tags. Fill both sections in the draft and finalize it again.")
+
+
+def validate_dataset_captions(config: TrainingConfig, counter, manifest=None):
+    """Recompute exact section counts and hashes before a run touches its output.
+
+    GUI callers may use their portable counter; the isolated worker uses the
+    same serialized tokenizer backend and repeats this check independently.
+    """
+    from ..dataset import load_training_dataset
+    root = Path(config.dataset_path).expanduser()
+    if manifest is None:
+        manifest, _ = load_training_dataset(root)
+    _check_training_caption_format(manifest)
+    if config.caption_policy not in LABELS:
+        raise ValueError("Choose a supported training caption mode.")
+    recorded_tokenizers = manifest.get("tokenizers", {})
+    if recorded_tokenizers != counter.metadata:
+        raise ValueError("Dataset tokenizers or exact tokenizer engine differ from the selected base model. Re-finalize with this model's tokenizers.")
+    documents = []
+    errors = []
+    for entry in manifest["entries"]:
+        try:
+            text = (root / entry["caption"]).read_text(encoding="utf-8")
+            actual = counter.count(text).to_dict()
+            if actual != entry.get("tokens"):
+                raise ValueError("complete-file token counts do not match the finalized manifest; re-finalize this dataset")
+            document = parse_caption(text, "both")
+            counts = validate_caption(document, "both", counter)
+            recorded = entry.get("caption_sections")
+            if not isinstance(recorded, dict) or set(recorded) != set(counts):
+                raise ValueError("caption-section metadata does not match the finalized caption; re-finalize this dataset")
+            for section, count in counts.items():
+                metadata = recorded[section]
+                digest = hashlib.sha256(document.body(section).encode("utf-8")).hexdigest()
+                if (not isinstance(metadata, dict) or metadata.get("sha256") != digest
+                        or metadata.get("tokens") != count.to_dict()):
+                    raise ValueError(f"{section.title()} count or hash does not match the finalized manifest; re-finalize this dataset")
+            documents.append(document)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"{entry.get('image', '?')} ({entry.get('caption', '?')}): {exc}")
+    if errors:
+        raise ValueError("Caption validation failed:\n" + "\n".join(errors))
+    return documents
+
+
+def preflight(config: TrainingConfig, check_runtime=False, *, counter=None):
     errors = config.validate()
     warnings = []
     model = Path(config.model_path).expanduser()
@@ -324,7 +380,11 @@ def preflight(config: TrainingConfig, check_runtime=False):
                 errors.append(f"Selected {config.model_variant} variant is missing safetensors weights in {part}/. Download that component's variant or choose the correct files. App-generated model outputs use the default file variant.")
     try:
         from ..dataset import load_training_dataset
-        load_training_dataset(dataset)
+        manifest, _ = load_training_dataset(dataset)
+        if counter is None:
+            _check_training_caption_format(manifest)
+        else:
+            validate_dataset_captions(config, counter, manifest)
     except Exception as exc:
         errors.append(f"Finalized dataset: {exc}")
     resolved_output = output.resolve()

@@ -72,6 +72,66 @@ def test_package_refuses_wrong_runtime_release(tmp_path):
         builder.validate_llama(tmp_path)
 
 
+def tokenizer_fixture(tmp_path, *, version="0.22.2", license=True):
+    source = tmp_path / "tokenizer-site"
+    package = source / "tokenizers"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("# tokenizer fixture\n")
+    (package / "tokenizers.abi3.so").write_bytes(b"small native tokenizer fixture")
+    metadata = source / "tokenizers-0.22.2.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(f"Name: tokenizers\nVersion: {version}\n")
+    (metadata / "RECORD").write_text("not needed in installed bundle")
+    if license:
+        (metadata / "licenses").mkdir()
+        (metadata / "licenses/LICENSE").write_text("Apache License, Version 2.0")
+    (source / "torch").mkdir()
+    (source / "torch/private-model.safetensors").write_bytes(b"never copy neighboring packages")
+    return source
+
+
+def test_bundle_tokenizers_only_copies_pinned_engine_metadata_and_license(tmp_path):
+    source = tokenizer_fixture(tmp_path)
+    target = tmp_path / "desktop-lib"
+    size = builder.bundle_tokenizers(source, target)
+    assert size > 0
+    assert (target / "tokenizers/tokenizers.abi3.so").is_file()
+    assert (target / "tokenizers-0.22.2.dist-info/METADATA").is_file()
+    assert (target / "tokenizers-0.22.2.dist-info/licenses/LICENSE").is_file()
+    assert not (target / "torch").exists()
+    assert not (target / "tokenizers-0.22.2.dist-info/RECORD").exists()
+
+
+def test_bundle_tokenizers_refuses_mismatched_metadata(tmp_path):
+    source = tokenizer_fixture(tmp_path, version="0.22.1")
+    with pytest.raises(ValueError, match="pinned version"):
+        builder.bundle_tokenizers(source, tmp_path / "desktop-lib")
+
+
+def test_bundle_tokenizers_requires_native_extension(tmp_path):
+    source = tokenizer_fixture(tmp_path)
+    (source / "tokenizers/tokenizers.abi3.so").unlink()
+    with pytest.raises(ValueError, match="native extension"):
+        builder.bundle_tokenizers(source, tmp_path / "desktop-lib")
+
+
+def test_bundle_tokenizers_supplies_license_when_upstream_wheel_omits_it(tmp_path):
+    source = tokenizer_fixture(tmp_path, license=False)
+    target = tmp_path / "desktop-lib"
+    builder.bundle_tokenizers(source, target)
+    text = (target / "tokenizers-0.22.2.dist-info/licenses/LICENSE").read_text()
+    assert "Apache License" in text and "Version 2.0" in text
+
+
+def test_bundle_tokenizers_rejects_file_symlink_outside_site_packages(tmp_path):
+    source = tokenizer_fixture(tmp_path)
+    secret = tmp_path / "private.txt"
+    secret.write_text("never package this")
+    (source / "tokenizers/escape.py").symlink_to(secret)
+    with pytest.raises(ValueError, match="escapes"):
+        builder.bundle_tokenizers(source, tmp_path / "desktop-lib")
+
+
 def test_package_runtime_manifest_cannot_read_outside_runtime(tmp_path):
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -171,6 +231,8 @@ def test_built_deb_normalizes_copied_private_directories(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builder, "ROOT", checkout)
     monkeypatch.setattr(builder, "bundle_qt", bundle_fixture_qt)
+    monkeypatch.setattr(builder, "default_tokenizers_path", lambda: qt)
+    monkeypatch.setattr(builder, "bundle_tokenizers", lambda _source, _destination: 0)
     original_umask = os.umask(0o077)
     try:
         package = builder.build(runtime, qt, tmp_path / "fixture.deb")

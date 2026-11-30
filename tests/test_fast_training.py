@@ -1,4 +1,4 @@
-"""Fast preparation retains long captions and exact resumable sampling."""
+"""Fast preparation keeps strict bodies and exact resumable sampling."""
 from pathlib import Path
 import json
 
@@ -9,11 +9,11 @@ from test_training import tiny_sdxl_model
 from sdxl_trainer.training.config import LEGACY_TRAINING_FIELDS, TrainingConfig, fast_training_settings
 
 
-def test_fast_settings_preserve_complete_captions_and_mode_appropriate_optimizers():
+def test_fast_settings_preserve_caption_policy_and_mode_appropriate_optimizers():
     for mode, optimizer in (("full", "paged_adamw8bit"), ("lora", "adamw")):
         values = fast_training_settings(mode)
         assert values["optimizer"] == optimizer
-        assert values["caption_mode"] == "chunked"
+        assert "caption_policy" not in values and "caption_mode" not in values
         assert values["model_precision"] == values["precision"] == "bf16"
         assert not values["train_text_encoder"] and not values["train_vae"]
         assert not values["cpu_offload_saved_tensors"]
@@ -28,7 +28,7 @@ def test_old_recipes_keep_original_numerical_options():
     loaded = TrainingConfig.from_dict(values)
     for name, expected in LEGACY_TRAINING_FIELDS.items():
         assert getattr(loaded, name) == expected
-    assert loaded.caption_mode == "chunked"
+    assert loaded.caption_policy == "description"
 
 
 def _dataset(tiny_sdxl_model, tmp_path, monkeypatch, mixed=False):
@@ -50,8 +50,8 @@ def _dataset(tiny_sdxl_model, tmp_path, monkeypatch, mixed=False):
         paths.append(path)
     project = dataset.DatasetProject.create(tmp_path / "draft")
     project.import_images(paths)
-    project.save_caption(1, "a")
-    project.save_caption(2, " ".join(["a"] * 151))
+    project.save_generated_bodies(1, {"description": "a", "tags": "a"})
+    project.save_generated_bodies(2, {"description": "a a", "tags": "a"})
     counter = TokenCounter.from_model(tiny_sdxl_model)
     if mixed:
         return project.finalize_buckets_in_project(counter)[0].parent
@@ -63,13 +63,13 @@ def _config(model, dataset, output, **extra):
         mode="full", optimizer="sgd", model_precision="fp32", precision="fp32", device="cpu",
         train_text_encoder=False, train_vae=False, batch_size=1, gradient_accumulation_steps=1,
         max_steps=2, save_every=1, warmup_steps=0, learning_rate=.001,
-        caption_mode="chunked", frozen_vae_cache_mode="sample", precompute_frozen_cache=True,
+        caption_policy="description", frozen_vae_cache_mode="sample", precompute_frozen_cache=True,
         frozen_text_cache_ram_mib=4, vae_cache_ram_mib=4,
         monitor_gpu=False, profile_phases=False, **extra)
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["single-snapshot", "all-buckets"])
-def test_prepared_caches_cover_two_images_keep_all_windows_and_resume_exactly(tiny_sdxl_model, tmp_path, monkeypatch, mixed):
+def test_prepared_caches_cover_two_images_and_resume_exactly(tiny_sdxl_model, tmp_path, monkeypatch, mixed):
     import torch
     from diffusers import AutoencoderKL, UNet2DConditionModel
     from safetensors.torch import load_file
@@ -112,10 +112,10 @@ def test_prepared_caches_cover_two_images_keep_all_windows_and_resume_exactly(ti
     worker.run(config)
     # A resumed preparation reads persistent caches, without invoking the VAE.
     assert ordering == ["encode", "encode", "update", "update"]
-    assert sorted(sequence_lengths) == [77, 231]
+    assert sorted(sequence_lengths) == [77, 77]
     assert len(set(spatial_shapes)) == (2 if mixed else 1)
     cache = Path(config.output_dir) / "working/text"
-    assert sorted(load_file(str(p))["prompt"].shape[1] for p in cache.glob("*.safetensors")) == [77, 231]
+    assert sorted(load_file(str(p))["prompt"].shape[1] for p in cache.glob("*.safetensors")) == [77, 77]
     assert len(list((Path(config.output_dir) / "working/latents").glob("*.safetensors"))) == 2
     straight = _config(tiny_sdxl_model, finalized, tmp_path / "straight")
     straight.batch_size = config.batch_size

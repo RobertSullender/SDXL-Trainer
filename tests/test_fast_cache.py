@@ -27,8 +27,7 @@ def samples(path, **kwargs):
 
 
 def texts(path, **kwargs):
-    return FrozenTextCache(path, "base-model", caption_mode=kwargs.pop("caption_mode", "native"),
-                           precision=kwargs.pop("precision", "bf16"), encoding_policy=kwargs.pop("encoding_policy", "cuda-tf32"),
+    return FrozenTextCache(path, "base-model", precision=kwargs.pop("precision", "bf16"), encoding_policy=kwargs.pop("encoding_policy", "cuda-tf32"),
                            prompt_width=4, pooled_width=3, **kwargs)
 
 
@@ -158,18 +157,16 @@ def test_text_cache_preserves_full_tensor_pair_and_skips_encoder(tmp_path):
     assert all(not tensor.requires_grad for tensor in cached)
 
 
-def test_text_cache_keys_include_caption_mode_precision_and_encode_policy(tmp_path):
-    native = texts(tmp_path)
-    chunked = texts(tmp_path, caption_mode="chunked")
+def test_text_cache_keys_include_body_precision_and_encode_policy(tmp_path):
+    strict = texts(tmp_path)
     fp32 = texts(tmp_path, precision="fp32")
     cpu = texts(tmp_path, encoding_policy="cpu-strict")
-    keys = {cache.path_for("a") for cache in (native, chunked, fp32, cpu)}
-    assert len(keys) == 4
-    assert native.path_for("a") != native.path_for("b")
-    assert chunked.lookup("a") is None
-    chunked.get("a", lambda: text_pair(2))
-    assert native.lookup("a") is None
-    assert chunked.lookup("a")[0].shape[1] == 154
+    keys = {cache.path_for("a") for cache in (strict, fp32, cpu)}
+    assert len(keys) == 3
+    assert strict.path_for("a") != strict.path_for("b")
+    strict.get("a", text_pair)
+    assert fp32.lookup("a") is None and cpu.lookup("a") is None
+    assert strict.lookup("a")[0].shape[1] == 77
 
 
 def test_text_cache_lru_budget_and_invalidation(tmp_path):
@@ -185,9 +182,9 @@ def test_text_cache_lru_budget_and_invalidation(tmp_path):
     assert cache.memory_bytes == 0
 
 
-def test_clear_text_ram_retains_all_windows_and_skips_encoders(tmp_path):
-    cache = texts(tmp_path, caption_mode="chunked")
-    expected = cache.get("complete caption", lambda: text_pair(3))
+def test_clear_text_ram_retains_body_and_skips_encoders(tmp_path):
+    cache = texts(tmp_path)
+    expected = cache.get("complete caption", text_pair)
     path = cache.path_for("complete caption")
     original_bytes = path.read_bytes()
     assert cache.memory_bytes > 0 and cache.memory_entries == 1
@@ -196,7 +193,7 @@ def test_clear_text_ram_retains_all_windows_and_skips_encoders(tmp_path):
     assert path.read_bytes() == original_bytes
     actual = cache.get("complete caption", lambda: pytest.fail("Clearing RAM must not invoke text encoders"))
     assert all(torch.equal(left, right) for left, right in zip(actual, expected))
-    assert actual[0].shape[1] == 231
+    assert actual[0].shape[1] == 77
     assert 0 < cache.memory_bytes <= cache._cache.memory_limit_bytes
 
 

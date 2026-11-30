@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import fields
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import pytest
@@ -18,7 +19,7 @@ def legacy_training_config(**overrides):
         "paged_cuda_override": "", "precompute_frozen_cache": False,
         "frozen_vae_cache_mode": "posterior", "frozen_text_cache_ram_mib": 0,
         "vae_cache_ram_mib": 128, "cpu_offload_saved_tensors": True,
-        "adamw_fused": False, "allow_tf32": False, "caption_mode": "chunked",
+        "adamw_fused": False, "allow_tf32": False, "caption_policy": "description",
         **overrides,
     })
 
@@ -109,7 +110,7 @@ def test_resume_rejects_changed_optimizer_backend_before_writing(tmp_path):
     config = legacy_training_config(model_path=str(tmp_path / "model"), dataset_path=str(tmp_path / "dataset"),
                             output_dir=str(tmp_path / "new-run"), resume_from=str(checkpoint),
                             optimizer_update_device="cuda")
-    info = {"version": 1, "step": 1, "epoch": 0, "batch_cursor": 0,
+    info = {"version": 2, "step": 1, "epoch": 0, "batch_cursor": 0,
             "config": _config_identity(config), "dataset_fingerprint": "dataset",
             "model_fingerprint": "model", "original_max_steps": config.max_steps}
     (checkpoint / "checkpoint.json").write_text(json.dumps(info))
@@ -123,13 +124,14 @@ def test_resume_rejects_changed_optimizer_backend_before_writing(tmp_path):
     assert (checkpoint / "optimizer/first_moment.bin").read_bytes() == b"preserve"
     config.optimizer_update_device = "auto"
     assert validate_resume_identity(config, "dataset", "model")["step"] == 1
-    # Older checkpoints did not save placement; their default is the original
-    # no-component-offload behavior, and a changed placement must be rejected.
+    # Missing strict-run identity fields are never silently supplied on resume.
     info["config"].pop("component_offload")
     (checkpoint / "checkpoint.json").write_text(json.dumps(info))
-    assert validate_resume_identity(config, "dataset", "model")["step"] == 1
-    config.component_offload = "text_encoders_cpu"
     with pytest.raises(ValueError, match="differ"):
+        validate_resume_identity(config, "dataset", "model")
+    info["version"] = 1
+    (checkpoint / "checkpoint.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="Legacy runs cannot be resumed"):
         validate_resume_identity(config, "dataset", "model")
 
 
@@ -238,7 +240,7 @@ def test_tiny_sharded_diffusers_training_output_roundtrip(tiny_sdxl_model, tmp_p
     source = tmp_path / "original.png"
     Image.new("RGB", (64, 64), "purple").save(source)
     project = dataset.DatasetProject.create(tmp_path / "draft")
-    project.import_images([source]); project.save_caption(1, "a")
+    project.import_images([source]); project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     run = tmp_path / "run"
     config = legacy_training_config(model_path=str(tiny_sdxl_model), dataset_path=str(finalized), output_dir=str(run),
@@ -327,7 +329,7 @@ def test_tiny_joint_training_exact_resume_and_diffusers_output(tiny_sdxl_model, 
     Image.new("RGB", (64, 64), "purple").save(original)
     draft = dataset.DatasetProject.create(tmp_path / "draft")
     draft.import_images([original])
-    draft.save_caption(1, "a")
+    draft.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = draft.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     run_root = draft.root / "runs" / "resumed"
     config = legacy_training_config(model_path=str(tiny_sdxl_model), dataset_path=str(finalized), output_dir=str(run_root), mode=mode, train_text_encoder=True, train_vae=True, device="cpu", precision="fp32", batch_size=1, gradient_accumulation_steps=2, max_steps=2, save_every=1, rank=2, lora_alpha=2, gradient_checkpointing=True, warmup_steps=0)
@@ -373,9 +375,15 @@ def test_tiny_joint_training_exact_resume_and_diffusers_output(tiny_sdxl_model, 
     caption_file = snapshot / "Img-1.txt"
     original_manifest, original_caption = manifest_file.read_bytes(), caption_file.read_bytes()
     changed_manifest = json.loads(original_manifest)
-    caption_file.write_text("a a")
+    changed_caption = "**Description**\na a\n\n**Tags**\na"
+    caption_file.write_text(changed_caption)
     changed_manifest["entries"][0]["caption_sha256"] = dataset.sha256(caption_file)
-    changed_manifest["entries"][0]["tokens"] = TokenCounter.from_model(tiny_sdxl_model).count("a a").to_dict()
+    counter = TokenCounter.from_model(tiny_sdxl_model)
+    changed_manifest["entries"][0]["tokens"] = counter.count(changed_caption).to_dict()
+    changed_manifest["entries"][0]["caption_sections"]["description"] = {
+        "tokens": counter.count("a a").to_dict(),
+        "sha256": hashlib.sha256(b"a a").hexdigest(),
+    }
     manifest_file.write_text(json.dumps(changed_manifest))
     try:
         dataset.verify_finalized(snapshot)
@@ -422,7 +430,7 @@ def test_frozen_vae_cache_matches_uncached_training_bitwise(tiny_sdxl_model, tmp
     original = tmp_path / "image.png"
     Image.new("RGB", (64, 64), "purple").save(original)
     project = dataset.DatasetProject.create(tmp_path / "project")
-    project.import_images([original]); project.save_caption(1, "a")
+    project.import_images([original]); project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     finalized_image = finalized / dataset.verify_finalized(finalized)["entries"][0]["image"]
     open_image = Image.open
@@ -473,7 +481,7 @@ def test_resume_enables_cache_without_changing_weights_or_existing_checkpoint(ti
     image = tmp_path / "image.png"
     Image.new("RGB", (64, 64), "orange").save(image)
     project = dataset.DatasetProject.create(tmp_path / "project")
-    project.import_images([image]); project.save_caption(1, "a")
+    project.import_images([image]); project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     values = dict(model_path=str(tiny_sdxl_model), dataset_path=str(finalized), mode="full",
         train_text_encoder=False, train_vae=False, device="cpu", precision="fp32", batch_size=1,
@@ -482,10 +490,8 @@ def test_resume_enables_cache_without_changing_weights_or_existing_checkpoint(ti
     monkeypatch.setattr(worker, "_STOP", True)
     worker.run(config)
     checkpoint = tmp_path / "resumed/checkpoints/step-00000001"
-    # Pre-override checkpoints had no CPU text precision field.
+    # Strict checkpoints preserve every semantic control.
     legacy_info = json.loads((checkpoint / "checkpoint.json").read_text())
-    legacy_info["config"].pop("cpu_text_precision")
-    legacy_info["config"].pop("paged_cuda_override")
     (checkpoint / "checkpoint.json").write_text(json.dumps(legacy_info, indent=2))
     old = (checkpoint / "checkpoint.json").read_bytes()
     # A checkpoint written by the earlier whole-component Safetensors writer
@@ -525,7 +531,7 @@ def test_interrupted_stream_does_not_publish_checkpoint(tiny_sdxl_model, tmp_pat
     source = tmp_path / "original.png"
     Image.new("RGB", (64, 64), "purple").save(source)
     project = dataset.DatasetProject.create(tmp_path / "project")
-    project.import_images([source]); project.save_caption(1, "a")
+    project.import_images([source]); project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     real_save = checkpoint_stream.save_safetensors_stream
     def fail_second(tensors, path, *args, **kwargs):
@@ -559,7 +565,7 @@ def test_nonfinite_vae_latents_stop_before_unet_or_checkpoint(tiny_sdxl_model, t
         return result
     monkeypatch.setattr(worker,'preflight',synthetic);monkeypatch.setattr(worker,'_STOP',False)
     source=tmp_path/'source.png';Image.new('RGB',(64,64),'purple').save(source)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([source]);project.save_caption(1,'a')
+    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([source]);project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized=project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     monkeypatch.setattr(AutoencoderKL,'encode',lambda self,pixels: SimpleNamespace(
         latent_dist=SimpleNamespace(sample=lambda: torch.full((pixels.shape[0],4,8,8),float('nan')))))
@@ -625,7 +631,7 @@ def test_single_file_export_preserves_qkv_projection_and_vae_shapes(tmp_path, mo
 
 @pytest.mark.parametrize("filename", ["lora_diffusers.safetensors", "lora_comfyui.safetensors"])
 def test_portable_standard_lora_preserves_nondefault_alpha(tiny_sdxl_model, tmp_path, filename):
-    """Both portable formats preserve alpha/rank for UNet and both CLIPs."""
+    """Diffusers reload and canonical ComfyUI deltas retain alpha/rank for both CLIPs."""
     import torch
     from diffusers import StableDiffusionXLPipeline
     from peft import LoraConfig, get_peft_model_state_dict, inject_adapter_in_model
@@ -653,8 +659,37 @@ def test_portable_standard_lora_preserves_nondefault_alpha(tiny_sdxl_model, tmp_
         for key, value in state.items():
             torch.testing.assert_close(value, unchanged[name][key], atol=0, rtol=0)
     reloaded = StableDiffusionXLPipeline.from_pretrained(str(tiny_sdxl_model), local_files_only=True, use_safetensors=True)
-    reloaded.load_lora_weights(str(folder), weight_name=filename, local_files_only=True)
-    reloaded.fuse_lora()
+    if filename == "lora_diffusers.safetensors":
+        reloaded.load_lora_weights(str(folder), weight_name=filename, local_files_only=True)
+        reloaded.fuse_lora()
+    else:
+        # ComfyUI's canonical SDXL aliases are the consumer contract. Current
+        # Diffusers 5 cannot load ComfyUI CLIP-L wrapper aliases into its bare
+        # CLIP-L class, so use that file's native linear-LoRA alpha/rank rule.
+        import re
+        from safetensors.torch import load_file
+        portable = load_file(str(folder / filename))
+        unet_modules = {name.replace(".", "_"): module for name, module in reloaded.unet.named_modules()
+                        if isinstance(module, torch.nn.Linear)}
+        for key, down in portable.items():
+            if not key.endswith(".lora_down.weight"):
+                continue
+            alias = key.removesuffix(".lora_down.weight")
+            if alias.startswith("lora_unet_"):
+                module = unet_modules[alias.removeprefix("lora_unet_")]
+            else:
+                match = re.fullmatch(r"lora_te([12])_text_model_encoder_layers_(\d+)_self_attn_(q_proj|k_proj|v_proj|out_proj)", alias)
+                assert match, f"Not a canonical SDXL ComfyUI CLIP alias: {alias}"
+                stream, layer, projection = match.groups()
+                encoder = reloaded.text_encoder if stream == "1" else reloaded.text_encoder_2
+                path = f"encoder.layers.{layer}.self_attn.{projection}"
+                if hasattr(encoder, "text_model"):
+                    path = "text_model." + path
+                module = encoder.get_submodule(path)
+            up = portable[alias + ".lora_up.weight"]
+            scale = portable[alias + ".alpha"].item() / down.shape[0]
+            with torch.no_grad():
+                module.weight.add_((up @ down) * scale)
     for name, component in components.items():
         for module_name, module in list(component.named_modules()):
             if isinstance(module, BaseTunerLayer):
@@ -663,7 +698,8 @@ def test_portable_standard_lora_preserves_nondefault_alpha(tiny_sdxl_model, tmp_
                 parent = component.get_submodule(parent_name) if parent_name else component
                 setattr(parent, child, module.get_base_layer())
         # Unload fused tuner wrappers on the consumer side before comparing keys.
-    reloaded.unload_lora_weights()
+    if filename == "lora_diffusers.safetensors":
+        reloaded.unload_lora_weights()
     for name, component in components.items():
         actual = getattr(reloaded, name).state_dict()
         expected = component.state_dict()
@@ -717,3 +753,38 @@ def test_resume_rejects_newer_checkpoint_before_mutating_run(tmp_path):
     TrainingConfig().save(output / "training-config.json")
     config = TrainingConfig(output_dir=str(output), resume_from=str(output / "checkpoints" / "step-00000001"))
     assert any("newer checkpoint" in error for error in output_safety_errors(config))
+
+
+@pytest.mark.parametrize('wrapper', ['', 'text_model.'])
+def test_comfyui_text_encoder_one_uses_canonical_sdxl_alias(wrapper):
+    torch = pytest.importorskip('torch')
+    from sdxl_trainer.training.worker import _comfyui_lora_state
+    module = wrapper + 'encoder.layers.0.self_attn.k_proj'
+    down = torch.ones((2, 8))
+    up = torch.ones((8, 2))
+    states = {'text_encoder': {module+'.lora_A.weight': down, module+'.lora_B.weight': up},
+              'text_encoder_2': {'text_model.encoder.layers.0.self_attn.k_proj.lora_A.weight': down,
+                                 'text_model.encoder.layers.0.self_attn.k_proj.lora_B.weight': up},
+              'unet': {'down_blocks.1.attentions.0.to_q.lora_A.weight': down,
+                       'down_blocks.1.attentions.0.to_q.lora_B.weight': up}}
+    portable = _comfyui_lora_state(states, alpha=6, rank=2)
+    for prefix in ['lora_te1_text_model_encoder_layers_0_self_attn_k_proj',
+                   'lora_te2_text_model_encoder_layers_0_self_attn_k_proj',
+                   'lora_unet_down_blocks_1_attentions_0_to_q']:
+        assert portable[prefix+'.lora_down.weight'] is down
+        assert portable[prefix+'.lora_up.weight'] is up
+        assert portable[prefix+'.alpha'].item() == 6
+    assert not any(key.startswith('lora_te1_encoder_') for key in portable)
+    assert set(states['text_encoder']) == {module+'.lora_A.weight', module+'.lora_B.weight'}
+
+
+def test_comfyui_text_encoder_alias_collision_is_rejected():
+    torch = pytest.importorskip('torch')
+    from sdxl_trainer.training.worker import _comfyui_lora_state
+    state = {}
+    for wrapper in ['', 'text_model.']:
+        module = wrapper+'encoder.layers.0.self_attn.k_proj'
+        state[module+'.lora_A.weight'] = torch.ones((2, 8))
+        state[module+'.lora_B.weight'] = torch.ones((8, 2))
+    with pytest.raises(ValueError, match='Duplicate ComfyUI LoRA module name'):
+        _comfyui_lora_state({'text_encoder': state}, alpha=6, rank=2)

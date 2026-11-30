@@ -20,7 +20,9 @@ import traceback
 for _name, _value in {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "DO_NOT_TRACK": "1", "TOKENIZERS_PARALLELISM": "false"}.items():
     os.environ[_name] = _value
 
-from .config import CPU_TEXT_OFFLOAD, STAGED_UNET_OFFLOAD, LEGACY_TRAINING_FIELDS, TrainingConfig, output_safety_errors, preflight
+from .config import (CPU_TEXT_OFFLOAD, STAGED_UNET_OFFLOAD, CAPTION_ENCODING_VERSION, TrainingConfig,
+                     output_safety_errors, preflight, validate_dataset_captions)
+from ..caption_policy import LABELS, POLICY_VERSION, required_sections, selected_bodies
 
 _STOP = False
 _EMIT_LOCK = threading.RLock()  # SIGINT may emit while the main thread is already printing.
@@ -85,7 +87,8 @@ def _config_identity(config):
                "cache_frozen_vae", "vae_cache_ram_mib", "frozen_text_cache_ram_mib", "profile_phases", "monitor_gpu", "optimizer_update_device", "optimizer_gradient_storage", "final_export_shard_mib"}
     if config.frozen_vae_cache_mode == "sample" and not config.train_vae:
         ignored.remove("cache_frozen_vae")  # fixed samples versus fresh draws changes training
-    return {k: v for k, v in config.to_dict().items() if k not in ignored}
+    return {**{k: v for k, v in config.to_dict().items() if k not in ignored},
+            "caption_policy_version": POLICY_VERSION, "caption_encoding_version": CAPTION_ENCODING_VERSION}
 
 
 def validate_resume_identity(config, dataset_fingerprint, model_fingerprint):
@@ -97,29 +100,14 @@ def validate_resume_identity(config, dataset_fingerprint, model_fingerprint):
         return None
     checkpoint = Path(config.resume_from).expanduser().resolve(strict=True)
     info = json.loads((checkpoint / "checkpoint.json").read_text())
-    if info.get("version") != 1:
-        raise ValueError("Unsupported checkpoint version.")
+    if info.get("version") != 2:
+        raise ValueError("This checkpoint uses the removed chunked/native caption pipeline. Legacy runs cannot be resumed with strict caption modes; start a new run.")
     saved_config = info.get("config")
     if isinstance(saved_config, dict):
-        # Older version-1 checkpoints recorded the path in their identity.
-        # Compare a copy so their metadata is not modified on disk.
         ignored = {"dataset_path", "cache_frozen_vae", "vae_cache_ram_mib", "frozen_text_cache_ram_mib", "profile_phases", "monitor_gpu", "optimizer_update_device", "optimizer_gradient_storage", "final_export_shard_mib"}
         if config.frozen_vae_cache_mode == "sample" and not config.train_vae:
             ignored.remove("cache_frozen_vae")
         saved_config = {key: value for key, value in saved_config.items() if key not in ignored}
-        # Version-1 checkpoints created before component placement was exposed
-        # used the original all-selected-components-on-compute-device behavior.
-        saved_config.setdefault("component_offload", "none")
-        saved_config.setdefault("model_variant", "default")
-        saved_config.setdefault("model_precision", "fp32")
-        saved_config.setdefault("cpu_text_precision", "match")
-        saved_config.setdefault("paged_cuda_override", "")
-        saved_config.setdefault("vae_precision", "fp32")
-        saved_config.setdefault("loss_scale_initial", 4096.0)
-        saved_config.setdefault("loss_scale_growth_interval", 2000)
-        for name, value in LEGACY_TRAINING_FIELDS.items():
-            if name not in ignored:
-                saved_config.setdefault(name, value)
     if saved_config != _config_identity(config) or info.get("dataset_fingerprint") != dataset_fingerprint or info.get("model_fingerprint") != model_fingerprint:
         raise ValueError("Resume controls, base model or dataset differ from the checkpoint. Use the saved configuration and unchanged inputs.")
     if info.get("original_max_steps") != config.max_steps:
@@ -227,7 +215,12 @@ def _comfyui_lora_state(adapter_states, *, alpha, rank):
             if (up is None or down.ndim != 2 or up.ndim != 2
                     or down.shape[0] != rank or up.shape[1] != rank):
                 raise ValueError(f"Invalid {component} LoRA factor shapes or rank: {module}")
-            name = prefix + module.replace(".", "_")
+            # Transformers 5 exposes CLIP-L's encoder directly. ComfyUI's
+            # SDXL aliases still require the canonical text_model wrapper.
+            canonical_module = ("text_model." + module
+                                if component == "text_encoder" and module.startswith("encoder.")
+                                else module)
+            name = prefix + canonical_module.replace(".", "_")
             if name + ".alpha" in result:
                 raise ValueError(f"Duplicate ComfyUI LoRA module name: {name}")
             result[name + ".lora_down.weight"] = down
@@ -323,7 +316,7 @@ def _run(config, telemetry, resources):
     from ..tokens import TokenCounter, tokenizer_fingerprint
     from .disk_optimizer import NonFiniteGradients, create_disk_adamw
     from .loss_scaler import DynamicLossScaler
-    from .long_prompt import CACHE_VERSION, encode_long_prompt, pad_prompt_batch
+    from .long_prompt import CACHE_VERSION, encode_caption_body, combine_caption_bodies, batch_caption_conditioning
     paged_runtime = None
     if config.optimizer == "paged_adamw8bit":
         from .paged_adamw import load_paged_runtime
@@ -339,16 +332,13 @@ def _run(config, telemetry, resources):
     for name, fingerprint in fingerprints.items():
         if recorded.get(name) != fingerprint:
             raise ValueError("Dataset tokenizers differ from the selected base model. Re-finalize with this model's tokenizers.")
-    captions = []
-    for entry in manifest["entries"]:
-        text = (dataset_path / entry["caption"]).read_text(encoding="utf-8")
-        actual = counter.count(text)
-        recorded_tokens = entry.get("tokens", {})
-        if (actual.clip_l, actual.clip_g) != (recorded_tokens.get("clip_l"), recorded_tokens.get("clip_g")):
-            raise ValueError(f"{entry['caption']} token counts do not match the finalized manifest. Re-finalize this dataset.")
-        captions.append(text)
+    captions = validate_dataset_captions(config, counter, manifest)
     if not captions:
         raise ValueError("Dataset contains no images.")
+    # One record per image; only body preparation is flattened and deduplicated.
+    body_texts = list(dict.fromkeys(document.body(section)
+                                  for document in captions
+                                  for section in required_sections(config.caption_policy)))
     base_digest = hashlib.sha256()
     for asset in sorted(model_path.rglob("*")):
         if asset.is_file() and asset.suffix in {".json", ".safetensors", ".txt"}:
@@ -364,7 +354,7 @@ def _run(config, telemetry, resources):
     torch.manual_seed(config.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(config.seed)
-    emit("status", message=f"Training caption context: {config.caption_mode}; TF32 policy {config.tf32_policy} (matmul {torch.backends.cuda.matmul.allow_tf32}, cuDNN {torch.backends.cudnn.allow_tf32}).")
+    emit("status", message=f"Caption mode: {LABELS[config.caption_policy]}; strict 77-token bodies; TF32 policy {config.tf32_policy} (matmul {torch.backends.cuda.matmul.allow_tf32}, cuDNN {torch.backends.cudnn.allow_tf32}).")
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     dtype = dtype_map[config.model_precision]
     vae_dtype = dtype_map[config.vae_precision]
@@ -396,7 +386,8 @@ def _run(config, telemetry, resources):
     pipeline.set_progress_bar_config(disable=True)
     unet, vae = pipeline.unet, pipeline.vae
     encoders = [pipeline.text_encoder, pipeline.text_encoder_2]
-    tokenizers = [pipeline.tokenizer, pipeline.tokenizer_2]
+    # Counting and training must use exactly the same serialized backend.
+    tokenizers = [counter.tokenizer_one, counter.tokenizer_two]
     scheduler = DDPMScheduler.from_config(pipeline.scheduler.config)
     components = {"unet": unet}
     if config.train_text_encoder:
@@ -422,13 +413,12 @@ def _run(config, telemetry, resources):
                     memory_limit_bytes=config.vae_cache_ram_mib * 1024 * 1024)
                     if not config.train_vae and config.cache_frozen_vae and config.frozen_vae_cache_mode == "sample" else None)
     frozen_text_cache = (FrozenTextCache(output / "working" / "text", model_fingerprint,
-                        caption_mode=config.caption_mode, precision=config.model_precision,
+                        precision=config.model_precision,
                         encoding_policy=f"{CACHE_VERSION}/{'prepare-' + config.device if config.precompute_frozen_cache else 'lazy-cpu'}/{config.precision}/tf32-{config.allow_tf32}",
                         memory_limit_bytes=config.frozen_text_cache_ram_mib * 1024 * 1024,
                         prompt_width=sum(int(encoder.config.hidden_size) for encoder in encoders),
                         pooled_width=int(encoders[1].config.projection_dim))
                         if not config.train_text_encoder and config.cache_frozen_text else None)
-    empty_conditioning = None
 
     def cache_pixels(entry):
         with Image.open(dataset_path / entry["image"]) as image:
@@ -438,7 +428,7 @@ def _run(config, telemetry, resources):
     def frozen_encode(text, device):
         with torch.no_grad(), (torch.autocast(device_type=config.device, dtype=dtype_map[config.precision], cache_enabled=False)
                               if config.precision != "fp32" and config.precompute_frozen_cache else nullcontext()):
-            prompt, pooled = encode_long_prompt(text, tokenizers, encoders, device, caption_mode=config.caption_mode)
+            prompt, pooled = encode_caption_body(text, tokenizers, encoders, device)
             return prompt.to(dtype=dtype), pooled.to(dtype=dtype)
 
     if config.precompute_frozen_cache and any(cache is not None for cache in (sample_cache, vae_cache, frozen_text_cache)):
@@ -468,18 +458,16 @@ def _run(config, telemetry, resources):
                 timings["vae_seconds"] = round(time.monotonic() - started, 3)
             if frozen_text_cache is not None:
                 started = time.monotonic()
-                emit("status", message=f"Preparing full {config.caption_mode} frozen text cache on {config.device}: {len(captions)} captions.")
+                emit("status", message=f"Preparing strict frozen text cache on {config.device}: {len(body_texts)} unique caption bodies.")
                 for encoder in encoders:
                     encoder.to(config.device)
-                for index, text in enumerate(captions):
+                for index, text in enumerate(body_texts):
                     if _STOP:
                         emit("complete", stopped=True, step=0, message="Stopped during cache preparation; completed caches are retained.")
                         return
                     frozen_text_cache.get(text, lambda text=text: frozen_encode(text, config.device))
-                    if (index + 1) % 50 == 0 or index + 1 == len(captions):
-                        emit("status", message=f"Prepared text cache {index + 1}/{len(captions)}.")
-                if config.batch_size > 1:
-                    empty_conditioning = frozen_encode("", config.device)[0].detach().cpu()
+                    if (index + 1) % 50 == 0 or index + 1 == len(body_texts):
+                        emit("status", message=f"Prepared text cache {index + 1}/{len(body_texts)} bodies.")
                 for encoder in encoders:
                     encoder.to("cpu")
                 if config.device == "cuda":
@@ -582,7 +570,7 @@ def _run(config, telemetry, resources):
 
     def save_checkpoint():
         checkpoint_started = time.monotonic()
-        # The complete-caption working set can occupy several GiB. Release
+        # The caption-body working set can occupy several GiB. Release
         # disposable RAM copies before model/optimizer serialization; persistent
         # validated entries remain available for the next step or resume.
         for cache in (frozen_text_cache, sample_cache, vae_cache):
@@ -619,7 +607,7 @@ def _run(config, telemetry, resources):
             paged_checkpoint.save_state(temporary / "optimizer")
         else:
             torch.save(optimizer.state_dict(), temporary / "optimizer.pt")
-        info = {"version": 1, "step": step, "epoch": epoch, "batch_cursor": batch_cursor, "config": _config_identity(config), "dataset_fingerprint": dataset_fingerprint, "model_fingerprint": model_fingerprint, "original_max_steps": config.max_steps}
+        info = {"version": 2, "step": step, "epoch": epoch, "batch_cursor": batch_cursor, "config": _config_identity(config), "dataset_fingerprint": dataset_fingerprint, "model_fingerprint": model_fingerprint, "original_max_steps": config.max_steps}
         (temporary / "checkpoint.json").write_text(json.dumps(info, indent=2))
         temporary.rename(destination)
         emit("checkpoint", path=str(destination), step=step,
@@ -660,25 +648,20 @@ def _run(config, telemetry, resources):
             config.save(output / "training-config.json")
         emit("status", message=f"Resumed optimizer step {step}, epoch {epoch}, batch {batch_cursor}.")
 
-    def encode_captions(indices):
-        nonlocal empty_conditioning
+    def encode_captions(indices, caption_epoch):
         results = []
         context = nullcontext() if config.train_text_encoder else torch.no_grad()
         with context:
             for index in indices:
-                text = captions[index]
-                if frozen_text_cache is not None:
-                    prompt, pooled = frozen_text_cache.get(text, lambda: frozen_encode(text, config.device))
-                    results.append((prompt.to(config.device), pooled.to(config.device)))
-                    continue
-                prompt, pooled = encode_long_prompt(text, tokenizers, encoders, config.device, caption_mode=config.caption_mode)
-                results.append((prompt, pooled))
-            empty = None
-            if frozen_text_cache is not None and len({prompt.shape[1] for prompt, _ in results}) > 1:
-                if empty_conditioning is None:
-                    empty_conditioning = frozen_encode("", config.device)[0].detach().cpu()
-                empty = empty_conditioning.to(config.device)
-            return pad_prompt_batch(results, tokenizers, encoders, config.device, empty_prompt=empty)
+                bodies = []
+                for text in selected_bodies(captions[index], config.caption_policy, epoch=caption_epoch):
+                    if frozen_text_cache is not None:
+                        prompt, pooled = frozen_text_cache.get(text, lambda text=text: frozen_encode(text, config.device))
+                        bodies.append((prompt.to(config.device), pooled.to(config.device)))
+                    else:
+                        bodies.append(encode_caption_body(text, tokenizers, encoders, config.device))
+                results.append(combine_caption_bodies(bodies))
+            return batch_caption_conditioning(results)
 
     batches = bucket_batches(manifest["entries"], config.batch_size, config.seed, epoch)
     optimizer.zero_grad(set_to_none=True)
@@ -730,7 +713,7 @@ def _run(config, telemetry, resources):
                     # both all-CPU and CPU-text/GPU-UNet configurations.
                     text_context = torch.autocast(device_type="cpu", enabled=False) if config.cpu_text_precision == "fp32" else nullcontext()
                     with text_context:
-                        prompt, pooled, prompt_mask = encode_captions(indices)
+                        prompt, pooled, prompt_mask = encode_captions(indices, epoch)
                 vae_device = next(vae.parameters()).device
                 if stage_unet:
                     with phase("offload_unet"):

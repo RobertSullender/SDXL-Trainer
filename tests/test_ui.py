@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PySide6.QtGui import QContextMenuEvent, QImage, QTextCharFormat
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -23,9 +23,11 @@ from sdxl_trainer import app as desktop
 from sdxl_trainer.captioning import CaptionError
 from sdxl_trainer.dataset import DatasetProject, verify_finalized
 from sdxl_trainer.runtime import RemoteTokenCounter
-from sdxl_trainer.tokens import TokenCounts
+from sdxl_trainer.tokens import TokenCounter, TokenCounts
 from sdxl_trainer.training.config import TrainingConfig, fast_training_settings
 from sdxl_trainer.widgets import ConfigForm
+
+REAL_REQUEST_TOKEN_COUNT = desktop.Window.request_token_count
 
 
 @pytest.fixture(scope="session")
@@ -43,6 +45,29 @@ def wait_until(qt_app, predicate, timeout=5):
     qt_app.processEvents()
 
 
+def ui_token_counter():
+    """Deterministic exact-in-fixture tokenizer; real backend parity has its own tests."""
+    class Tokenizer:
+        model_max_length = 77
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [0, *range(len(text.split())), 1]}
+    return TokenCounter(Tokenizer(), Tokenizer())
+
+
+def attach_ui_counter(window):
+    window.local_counter = ui_token_counter()
+    for editor in (window.caption, window.tags_caption):
+        editor.set_counter(window.local_counter)
+    if window.project:
+        window.project.caption_counter = window.local_counter
+    window.sync_caption_lock()
+
+
+def caption_settings_values(path):
+    return {key: value for key, value in json.loads(path.read_text()).items()
+            if key != "prompt_presets"}
+
+
 @pytest.fixture
 def window(qt_app, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -52,7 +77,13 @@ def window(qt_app, tmp_path, monkeypatch):
     qt_exceptions = []
     monkeypatch.setattr(desktop.Window, "error", lambda self, text: errors.append(text))
     monkeypatch.setattr(sys, "excepthook", lambda *args: qt_exceptions.append(args))
+    def fixture_count(self):
+        if self.local_counter is None:
+            attach_ui_counter(self)
+        return REAL_REQUEST_TOKEN_COUNT(self)
+    monkeypatch.setattr(desktop.Window, "request_token_count", fixture_count)
     result = desktop.Window()
+    attach_ui_counter(result)
     result.test_errors = errors
     result.show()
     qt_app.processEvents()
@@ -66,6 +97,11 @@ def window(qt_app, tmp_path, monkeypatch):
     result.close()
     qt_app.processEvents()
     assert not qt_exceptions, qt_exceptions
+    # Restore spies on child Qt objects before destroying their C++ owners.
+    monkeypatch.undo()
+    result.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qt_app.processEvents()
 
 
 def imported_project(tmp_path, count=2):
@@ -181,21 +217,54 @@ def test_new_import_edit_switch_and_reopen_native_workflow(window, qt_app, tmp_p
         originals.append(str(path))
         original_bytes.append(path.read_bytes())
     monkeypatch.setattr(desktop.file_dialogs, "get_open_file_names", lambda *a, **k: (originals, ""))
+    window.review_crops.setChecked(False)
     window.import_images(False)
     wait_until(qt_app, lambda: window.task is None)
     assert window.images.count() == 2 and window.entry_id == 2
     window.images.setCurrentRow(0)
     window.caption.setPlainText("First reviewed image caption.")
     window.images.setCurrentRow(1)
-    assert window.project.caption_text(1) == "First reviewed image caption."
+    assert window.project.caption_body(1, "description") == "First reviewed image caption."
     window.caption.setPlainText("Second reviewed image caption.")
-    wait_until(qt_app, lambda: window.project.caption_text(2) == "Second reviewed image caption.")
+    wait_until(qt_app, lambda: window.project.caption_body(2, "description") == "Second reviewed image caption.")
     window.open_project()
     assert window.images.count() == 2
-    assert window.project.caption_text(1) == "First reviewed image caption."
-    assert window.project.caption_text(2) == "Second reviewed image caption."
+    assert window.project.caption_body(1, "description") == "First reviewed image caption."
+    assert window.project.caption_body(2, "description") == "Second reviewed image caption."
     assert [Path(p).read_bytes() for p in originals] == original_bytes
     assert not window.test_errors
+
+
+@pytest.mark.parametrize(("width", "height", "mode"), [(1280, 640, "generate"), (720, 520, "manual")])
+def test_tiled_dataset_keeps_preview_editors_and_actions_reachable(window, qt_app, width, height, mode):
+    window.resize(width, height)
+    window.caption_workflow.setCurrentIndex(window.caption_workflow.findData(mode))
+    qt_app.processEvents()
+    assert (window.width(), window.height()) == (width, height)
+    assert window.compact_navigation.isVisible() == (width < 1100)
+    area = window.pages.currentWidget()
+    tools = window.manual_tools if mode == "manual" else window.generate_tools
+    rows = (window.preview, window.caption_view, window.caption_tabs, window.tokens_label, tools)
+    for above, below in zip(rows, rows[1:]):
+        assert above.mapTo(window, QPoint(0, above.height())).y() <= below.mapTo(window, QPoint()).y()
+    preview, remove, recrop = (
+        widget.rect().translated(widget.mapTo(window, QPoint()))
+        for widget in (window.preview, window.remove_images_button, window.recrop_button)
+    )
+    assert preview.contains(remove) and preview.contains(recrop)
+    assert remove.right() == recrop.right() and remove.bottom() < recrop.top()
+    assert preview.right() - remove.right() < remove.height()
+    assert remove.top() - preview.top() < remove.height()
+    finalize = next(b for b in tools.parent().findChildren(QPushButton) if b.text().startswith("Finalize dataset"))
+    area.ensureWidgetVisible(finalize, 1, 1)
+    qt_app.processEvents()
+    assert area.viewport().rect().contains(finalize.mapTo(area.viewport(), finalize.rect().center()))
+    if window.compact_navigation.isVisible():
+        window.compact_navigation.setCurrentIndex(2)
+        assert window.pages.currentIndex() == window.navigation.currentRow() == 2
+    window.resize(1320, 900)
+    qt_app.processEvents()
+    assert window.sidebar.isVisible() and window.compact_navigation.isHidden()
 
 
 @pytest.mark.parametrize("import_folder", [False, True])
@@ -212,7 +281,8 @@ def test_import_skips_upscaling_and_keeps_selection(window, qt_app, tmp_path, mo
                         lambda *a, **k: ([str(path) for path in sorted(sources.glob("*.png"))], ""))
 
     assert window.allow_upscale.isChecked()
-    assert not window.review_crops.isChecked()
+    assert window.review_crops.isChecked()
+    window.review_crops.setChecked(False)
     window.allow_upscale.setChecked(False)
     window.save_settings()
     assert desktop.load_settings()["allow_import_upscale"] is False
@@ -245,6 +315,9 @@ def test_manual_crop_review_wires_import_and_cancel(window, qt_app, tmp_path, mo
     original.paste("red", (0, 960, 1600, 1000))
     original.save(path)
     before = path.read_bytes()
+    source_caption = path.with_suffix(".txt")
+    source_text = "**Description**\nImported web description.\n\n**Tags**\nBlue"
+    source_caption.write_text(source_text, encoding="utf-8")
     monkeypatch.setattr(desktop.file_dialogs, "get_existing_directory", lambda *a, **k: str(sources))
     monkeypatch.setattr(desktop.file_dialogs, "get_open_file_names", lambda *a, **k: ([str(path)], ""))
 
@@ -252,24 +325,33 @@ def test_manual_crop_review_wires_import_and_cancel(window, qt_app, tmp_path, mo
     results = iter((QDialog.DialogCode.Rejected, QDialog.DialogCode.Accepted))
 
     class Review:
-        def __init__(self, inputs, fit, background, *, allow_upscale, parent):
+        def __init__(self, inputs, fit, background, *, allow_upscale, caption_config,
+                     session_state, save_callback, parent):
+            assert isinstance(caption_config, desktop.CaptionConfig)
             reviewed.append((inputs, fit, background, allow_upscale, parent))
             self.approved_crops = (ApprovedCrop(inputs[0], (0, 0, 1600, 960), (1344, 768)),)
+            self.session_state = session_state
+            self.save_callback = save_callback
 
         def exec(self):
             assert window.task is None
-            return next(results)
+            result = next(results)
+            if result == QDialog.DialogCode.Accepted:
+                self.session_state["rows"][0].update(box=[0, 0, 1600, 960], bucket=[1344, 768], status="Approved")
+            self.save_callback(self.session_state)
+            return result
 
         def deleteLater(self):
             pass
 
     monkeypatch.setattr(desktop, "CropReviewDialog", Review)
-    assert not window.review_crops.isChecked()
+    assert window.review_crops.isChecked()
+    window.review_crops.setChecked(False)
     window.review_crops.setChecked(True)
     window.allow_upscale.setChecked(False)
     manifest = (project.root / "project.json").read_bytes()
     window.import_images(import_folder)
-    wait_until(qt_app, lambda: window.status.text() == "Crop review cancelled.")
+    wait_until(qt_app, lambda: "Crop progress saved" in window.status.text())
     assert window.images.count() == 1
     assert (project.root / "project.json").read_bytes() == manifest
 
@@ -283,7 +365,9 @@ def test_manual_crop_review_wires_import_and_cancel(window, qt_app, tmp_path, mo
     with Image.open(project.image_path(2)) as saved:
         assert saved.size == (1344, 768)
         assert saved.getbbox() and saved.getextrema()[0] == (0, 0)
-    assert project.caption_text(2) == ""
+    assert project.caption_body(2, "description") == "Imported web description."
+    assert window.caption.toPlainText() == "Imported web description."
+    assert source_caption.read_text(encoding="utf-8") == source_text
     assert path.read_bytes() == before
     assert not window.test_errors
 
@@ -320,159 +404,24 @@ def test_cancelling_crop_scan_never_opens_review(window, qt_app, tmp_path, monke
     assert not window.test_errors
 
 
-@pytest.mark.parametrize(("operation", "expected", "count"), [
-    ("Set every caption", "yoga", 2),
-    ("Prepend to captions", "yoga, Pending local detail", 2),
-    ("Fill empty captions", "Pending local detail", 1),
-    ("Append to captions", "Pending local detail, yoga", 2),
+@pytest.mark.parametrize(("operation", "first", "second"), [
+    ("set", "yoga", "yoga"), ("prepend", "yoga", "yoga, Pending detail"),
+    ("empty", "yoga", "Pending detail"), ("append", "yoga", "Pending detail, yoga"),
+    ("clear", "", ""),
 ])
-def test_bulk_caption_flushes_edits_and_refreshes_selected_image(
-    window, qt_app, tmp_path, monkeypatch, operation, expected, count,
-):
-    assert not window.bulk_caption_button.isEnabled()
-    project, _ = imported_project(tmp_path)
-    window.set_project(project)
-    window.images.setCurrentRow(1)
-    window.caption.setPlainText("Pending local detail")
-
-    def apply_caption(dialog):
-        mode = dialog.findChild(QComboBox, "captionOperation")
-        editor = dialog.findChild(desktop.CaptionEditor)
-        buttons = dialog.findChild(QDialogButtonBox)
-        apply = next(b for b in buttons.buttons() if buttons.buttonRole(b) == QDialogButtonBox.ButtonRole.AcceptRole)
-        assert mode.currentText() == "Set every caption"
-        assert apply.text() == "Apply to 2 images"
-        assert not apply.isEnabled()
-        mode.setCurrentIndex(mode.findText(operation))
-        assert apply.text() == ("Apply to 1 image" if count == 1 else "Apply to 2 images")
-        editor.setPlainText("yoga")
-        assert apply.isEnabled()
-        apply.click()
-        return dialog.result()
-
-    monkeypatch.setattr(QDialog, "exec", apply_caption)
-    assert window.bulk_caption_button.isEnabled()
-    window.bulk_caption_button.click()
-    wait_until(qt_app, lambda: window.task is None)
-    assert window.entry_id == 2
-    assert window.caption.toPlainText() == expected
-    assert window.save_caption()
-    assert project.caption_text(1) == "yoga"
-    assert project.caption_text(2) == expected
-    assert window.status.text() == ("Updated 1 caption." if count == 1 else "Updated 2 captions.")
-    assert not window.test_errors
-
-
-def test_bulk_caption_empty_mode_disabled_when_no_captions_need_filling(window, tmp_path, monkeypatch):
-    project, _ = imported_project(tmp_path, count=1)
-    project.save_caption(1, "Already captioned.")
-    window.set_project(project)
-
-    def check_dialog(dialog):
-        mode = dialog.findChild(QComboBox, "captionOperation")
-        editor = dialog.findChild(desktop.CaptionEditor)
-        buttons = dialog.findChild(QDialogButtonBox)
-        apply = next(b for b in buttons.buttons() if buttons.buttonRole(b) == QDialogButtonBox.ButtonRole.AcceptRole)
-        mode.setCurrentIndex(mode.findText("Fill empty captions"))
-        editor.setPlainText("Shared text")
-        assert apply.text() == "Apply to 0 images"
-        assert not apply.isEnabled()
-        mode.setCurrentIndex(mode.findText("Prepend to captions"))
-        assert apply.text() == "Apply to 1 image"
-        assert apply.isEnabled()
-        return QDialog.DialogCode.Rejected
-
-    monkeypatch.setattr(QDialog, "exec", check_dialog)
-    window.bulk_caption_button.click()
-    assert project.caption_text(1) == "Already captioned."
-    assert not window.test_errors
-
-
-def test_bulk_caption_append_to_noncontiguous_selection(window, qt_app, tmp_path, monkeypatch):
-    project, _ = imported_project(tmp_path, 4)
-    project.save_caption(4, "Other caption")
-    window.set_project(project)
-    window.caption.setPlainText("Pending local detail")
-    window.images.item(2).setSelected(True)
-
-    def apply_caption(dialog):
-        mode = dialog.findChild(QComboBox, "captionOperation")
-        scope = dialog.findChild(QComboBox, "captionScope")
-        editor = dialog.findChild(desktop.CaptionEditor)
-        buttons = dialog.findChild(QDialogButtonBox)
-        apply = next(b for b in buttons.buttons() if buttons.buttonRole(b) == QDialogButtonBox.ButtonRole.AcceptRole)
-        assert scope.currentText() == "Selected images (2)"
-        mode.setCurrentIndex(mode.findText("Fill empty captions"))
-        assert apply.text() == "Apply to 1 image"
-        scope.setCurrentIndex(scope.findData("all"))
-        assert scope.currentText() == "All draft images (4)"
-        assert apply.text() == "Apply to 2 images"
-        mode.setCurrentIndex(mode.findText("Append to captions"))
-        scope.setCurrentIndex(scope.findData("selected"))
-        editor.setPlainText("yoga")
-        assert apply.isEnabled() and apply.text() == "Apply to 2 images"
-        apply.click()
-        return dialog.result()
-
-    monkeypatch.setattr(QDialog, "exec", apply_caption)
-    window.bulk_caption_button.click()
-    wait_until(qt_app, lambda: window.task is None)
-    assert [project.caption_text(index) for index in range(1, 5)] == [
-        "Pending local detail, yoga", "", "yoga", "Other caption",
-    ]
-    assert window.caption.toPlainText() == "Pending local detail, yoga"
-    assert [window.images.row(item) for item in window.images.selectedItems()] == [0, 2]
-    assert not window.test_errors
-
-
-def test_bulk_caption_clear_targets_only_selected_images(window, qt_app, tmp_path, monkeypatch):
+def test_inline_bulk_flushes_edits_in_scope(window, qt_app, tmp_path, monkeypatch, operation, first, second):
     project, _ = imported_project(tmp_path, 3)
-    project.save_caption(1, "First caption.")
-    project.save_caption(2, "Keep this caption.")
-    project.save_generated_caption(3, "Partial caption.", "Context full")
-    image_bytes = [project.image_path(entry.id).read_bytes() for entry in project.entries]
     window.set_project(project)
-
-    def clear_dialog(dialog):
-        operation = dialog.findChild(QComboBox, "captionOperation")
-        scope = dialog.findChild(QComboBox, "captionScope")
-        editor = dialog.findChild(desktop.CaptionEditor)
-        buttons = dialog.findChild(QDialogButtonBox)
-        apply = next(button for button in buttons.buttons()
-                     if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole)
-        scope.setCurrentIndex(scope.findData("all"))
-        operation.setCurrentIndex(operation.findData("clear"))
-        assert scope.currentData() == "selected"
-        assert not scope.isEnabled()
-        assert editor.isHidden()
-        assert apply.isEnabled()
-        if len(window.images.selectedItems()) == 1:
-            assert apply.text() == "Clear 1 caption"
-            buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
-        else:
-            assert apply.text() == "Clear 2 captions"
-            apply.click()
-        return dialog.result()
-
-    monkeypatch.setattr(QDialog, "exec", clear_dialog)
-    window.bulk_caption_button.click()
-    assert window.task is None
-    assert project.caption_text(1) == "First caption."
-    assert project.caption_text(3) == "Partial caption."
-    assert project.entries[2].caption_incomplete_reason == "Context full"
-
-    window.images.item(2).setSelected(True)
-    window.caption.setPlainText("Pending edit to clear.")
-    window.bulk_caption_button.click()
+    window.images.setCurrentRow(2)
+    window.caption.setPlainText("Pending detail")
+    window.images.item(0).setSelected(True)
+    window.caption_workflow.setCurrentIndex(window.caption_workflow.findData("manual"))
+    window.bulk_operation.setCurrentIndex(window.bulk_operation.findData(operation))
+    window.bulk_text.setPlainText("yoga")
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    window.bulk_apply.click()
     wait_until(qt_app, lambda: window.task is None)
-    assert window.entry_id == 1
-    assert window.caption.toPlainText() == ""
-    assert window.save_caption()
-    assert sorted(window.images.row(item) for item in window.images.selectedItems()) == [0, 2]
-    reopened = DatasetProject.open(project.root)
-    assert [reopened.caption_text(entry.id) for entry in reopened.entries] == ["", "Keep this caption.", ""]
-    assert not reopened.incomplete_captions()
-    assert [reopened.image_path(entry.id).read_bytes() for entry in reopened.entries] == image_bytes
+    assert [project.caption_body(i, "description") for i in (1, 2, 3)] == [first, "", second]
     assert not window.test_errors
 
 
@@ -480,9 +429,9 @@ def test_clear_captions_shortcut_confirms_selection_without_bulk_dialog(window, 
     shortcut = window.clear_captions_button
     assert not shortcut.isEnabled()
     project, _ = imported_project(tmp_path, 3)
-    project.save_caption(1, "First caption.")
-    project.save_caption(2, "Keep this caption.")
-    project.save_generated_caption(3, "Partial caption.", "Context full")
+    project.save_caption_body(1, "description", "First caption.")
+    project.save_caption_body(2, "description", "Keep this caption.")
+    project.save_generated_bodies(3, {"description": "Partial caption."}, "Description: " + "Context full")
     window.set_project(project)
     assert shortcut.isEnabled()
     window.images.clearSelection()
@@ -506,67 +455,16 @@ def test_clear_captions_shortcut_confirms_selection_without_bulk_dialog(window, 
     monkeypatch.setattr(QDialog, "exec", unexpected_dialog)
     shortcut.click()
     assert window.task is None
-    assert project.caption_text(1) == "First caption."
-    assert project.caption_text(3) == "Partial caption."
+    assert project.caption_body(1, "description") == "First caption."
+    assert project.caption_body(3, "description") == "Partial caption."
 
     window.caption.setPlainText("Pending edit.")
     shortcut.click()
     wait_until(qt_app, lambda: window.task is None)
     assert window.caption.toPlainText() == ""
-    assert [project.caption_text(i) for i in (1, 2, 3)] == ["", "Keep this caption.", ""]
+    assert [project.caption_body(i, "description") for i in (1, 2, 3)] == ["", "Keep this caption.", ""]
     assert not project.incomplete_captions()
     assert [window.images.row(item) for item in window.images.selectedItems()] == [0, 2]
-    assert not window.test_errors
-
-
-@pytest.mark.parametrize("whole_draft", [False, True])
-def test_trim_caption_shortcut_applies_to_chosen_scope(window, qt_app, tmp_path, monkeypatch, whole_draft):
-    project, _ = imported_project(tmp_path)
-    project.save_caption(2, "Another lengthy caption.")
-    window.set_project(project)
-    window.caption.setPlainText("Pending lengthy caption.")
-    monkeypatch.setattr(window, "request_token_count", lambda: None)
-    window.model_field.set_value(tmp_path / "local-model")
-    received = []
-
-    class Counter:
-        def __init__(self, python, model):
-            assert model == str(tmp_path / "local-model")
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            pass
-
-        def truncate(self, text):
-            received.append(text)
-            return text.split()[0]
-
-    def apply_trim(dialog):
-        mode = dialog.findChild(QComboBox, "captionOperation")
-        scope = dialog.findChild(QComboBox, "captionScope")
-        editor = dialog.findChild(desktop.CaptionEditor)
-        buttons = dialog.findChild(QDialogButtonBox)
-        apply = next(b for b in buttons.buttons() if buttons.buttonRole(b) == QDialogButtonBox.ButtonRole.AcceptRole)
-        assert mode.currentText() == "Trim to 77 tokens"
-        assert scope.currentText() == "Selected images (1)"
-        assert editor.isHidden()
-        if whole_draft:
-            scope.setCurrentIndex(scope.findData("all"))
-        assert apply.text() == ("Apply to 2 images" if whole_draft else "Apply to 1 image")
-        assert apply.isEnabled()
-        apply.click()
-        return dialog.result()
-
-    monkeypatch.setattr(desktop, "RemoteTokenCounter", Counter)
-    monkeypatch.setattr(QDialog, "exec", apply_trim)
-    window.trim_caption_button.click()
-    wait_until(qt_app, lambda: window.task is None)
-    assert received == (["Pending lengthy caption.", "Another lengthy caption."] if whole_draft else ["Pending lengthy caption."])
-    assert project.caption_text(1) == window.caption.toPlainText() == "Pending"
-    assert project.caption_text(2) == ("Another" if whole_draft else "Another lengthy caption.")
-    assert window.status.text() == ("Trimmed 2 captions." if whole_draft else "Trimmed 1 caption.")
     assert not window.test_errors
 
 
@@ -656,7 +554,7 @@ def test_opening_empty_project_clears_old_image_and_caption(window, qt_app, tmp_
     assert not window.caption.toPlainText()
     assert "Import images" in window.preview.image.text()
     assert not window.preview.isEnabled()
-    assert project.caption_text(1) == "Saved caption."
+    assert project.caption_body(1, "description") == "Saved caption."
 
 
 def test_dataset_preview_opens_current_image_at_actual_size_and_closes(window, qt_app, tmp_path):
@@ -688,7 +586,7 @@ def test_dataset_preview_opens_current_image_at_actual_size_and_closes(window, q
 
     assert not window.preview.isEnabled()
     project, _ = imported_project(tmp_path)
-    project.save_caption(1, "Caption for the current image.")
+    project.save_caption_body(1, "description", "Caption for the current image.")
     window.set_project(project)
     qt_app.processEvents()
     assert window.preview.isEnabled()
@@ -730,7 +628,7 @@ def test_dataset_preview_selects_last_viewed_image(window, qt_app, tmp_path, exi
     from sdxl_trainer.image_preview import ImageViewer
 
     project, _ = imported_project(tmp_path, 4)
-    project.save_caption(4, "Caption for the last viewed image.")
+    project.save_caption_body(4, "description", "Caption for the last viewed image.")
     window.set_project(project)
     window.images.setFixedHeight(180)
     window.images.setCurrentRow(1)
@@ -802,11 +700,11 @@ def test_dataset_preview_selects_last_viewed_image(window, qt_app, tmp_path, exi
     assert cursor.atEnd() and not cursor.hasSelection()
     QTest.keyClicks(qt_app.focusWidget(), " More detail.")
     assert window.caption.toPlainText() == "Caption for the last viewed image. More detail."
-    assert project.caption_text(2) == "Keep this draft edit."
+    assert project.caption_body(2, "description") == "Keep this draft edit."
     assert not window.test_errors
 
 
-def test_caption_settings_spellcheck_both_prompts(window, qt_app, tmp_path, monkeypatch):
+def test_caption_settings_spellcheck_caption_and_refine_prompts(window, qt_app, tmp_path, monkeypatch):
     project = DatasetProject.create(tmp_path / "prompts")
     window.set_project(project)
     window.navigation.setCurrentRow(1)
@@ -822,7 +720,8 @@ def test_caption_settings_spellcheck_both_prompts(window, qt_app, tmp_path, monk
                            if submenu.title() == "Spelling suggestions")
         next(action for action in suggestions.actions() if action.text() == "misspelled").trigger()
 
-    for name in ("system_prompt", "user_prompt"):
+    prompt_names = ("system_prompt", "user_prompt", "refine_system_prompt", "refine_user_prompt")
+    for name in prompt_names:
         editor = window.caption_form.controls[name]
         editor.setPlainText("A mispelled word.")
         qt_app.processEvents()
@@ -841,8 +740,8 @@ def test_caption_settings_spellcheck_both_prompts(window, qt_app, tmp_path, monk
         assert editor.toPlainText() == "A misspelled word."
 
     window.save_caption_settings_button.click()
-    saved = json.loads((project.root / "caption-prompts.json").read_text())
-    assert saved["system_prompt"] == saved["user_prompt"] == "A misspelled word."
+    saved = caption_settings_values(project.root / "caption-prompts.json")
+    assert all(saved[name] == "A misspelled word." for name in prompt_names)
     assert not window.test_errors
 
 
@@ -851,7 +750,7 @@ def test_project_caption_prompts_are_independent_and_reset_individually(window, 
     second = DatasetProject.create(tmp_path / "second-project")
     system = window.caption_form.controls["system_prompt"]
     user = window.caption_form.controls["user_prompt"]
-    defaults = desktop.default_prompts()
+    defaults = desktop.default_prompts("description")
     window.set_project(first)
     assert system.toPlainText() == defaults["system_prompt"]
     system.setPlainText("Describe the first project's subject.")
@@ -895,19 +794,146 @@ def test_reset_all_caption_settings_keeps_paths_and_saves_project_defaults(windo
     }
     window.caption_form.set_values({
         **selected_paths,
-        "trim_generated_captions": False,
         "max_tokens": 640,
         "thinking": True,
         "temperature": 0.37,
         "system_prompt": "Custom system prompt.",
         "user_prompt": "Custom user prompt.",
+        "refine_system_prompt": "Custom refine system prompt.",
+        "refine_user_prompt": "Custom refine request.",
     })
     reset.click()
 
-    expected = window._caption_defaults | selected_paths
+    expected = window._caption_defaults | selected_paths | desktop.default_prompts("description")
     assert window.caption_form.values() == expected
-    assert json.loads((project.root / "caption-prompts.json").read_text()) == expected
+    assert caption_settings_values(project.root / "caption-prompts.json") == expected
     assert (other.root / "caption-prompts.json").read_bytes() == other_settings
+    assert not window.test_errors
+
+
+def _refine_reset_buttons(window):
+    labels = ("Reset refine system prompt", "Reset refine user prompt", "Reset both refine prompts")
+    return tuple(next(button for button in window.findChildren(QPushButton) if button.text() == label)
+                 for label in labels)
+
+
+def test_refine_prompt_resets_are_project_only_and_keep_normal_caption_settings(window, qt_app, tmp_path):
+    controls = window.caption_form.controls
+    resets = _refine_reset_buttons(window)
+    assert all(not button.isEnabled() for button in resets)
+    assert not controls["refine_system_prompt"].isEnabled()
+    assert not controls["refine_user_prompt"].isEnabled()
+    first = DatasetProject.create(tmp_path / "refine-first")
+    second = DatasetProject.create(tmp_path / "refine-second")
+    window.set_project(first)
+    assert all(button.isEnabled() for button in resets)
+    values = {"system_prompt": "Normal caption system.", "user_prompt": "Normal caption request.",
+              "refine_system_prompt": "First refine system.\nPreserve detail.",
+              "refine_user_prompt": "First refine request.", "temperature": 0.43,
+              "model_path": str(tmp_path / "project-model.gguf"),
+              "mmproj_path": str(tmp_path / "project-mmproj.gguf"),
+              "server_executable": str(tmp_path / "project-server")}
+    window.caption_form.set_values(values)
+    assert window.save_caption_settings()
+    original_first = window.caption_form.values()
+    window.set_project(second)
+    defaults = desktop.CaptionConfig()
+    assert controls["refine_system_prompt"].toPlainText() == defaults.refine_system_prompt
+    assert controls["refine_user_prompt"].toPlainText() == defaults.refine_user_prompt
+    window.caption_form.set_values({"refine_system_prompt": "Second refine system.",
+                                    "refine_user_prompt": "Second refine request."})
+    assert window.save_caption_settings()
+    second_file = (second.root / "caption-prompts.json").read_bytes()
+    window.set_project(first)
+    assert window.caption_form.values() == original_first
+
+    resets[0].click()
+    expected = original_first | {"refine_system_prompt": defaults.refine_system_prompt}
+    assert window.caption_form.values() == expected
+    wait_until(qt_app, lambda: caption_settings_values(first.root / "caption-prompts.json") == expected)
+    resets[1].click()
+    expected["refine_user_prompt"] = defaults.refine_user_prompt
+    assert window.caption_form.values() == expected
+    controls["refine_system_prompt"].setPlainText("Another refinement experiment.")
+    controls["refine_user_prompt"].setPlainText("Another request.")
+    resets[2].click()
+    assert window.caption_form.values() == expected
+    assert caption_settings_values(first.root / "caption-prompts.json") == expected
+    assert (second.root / "caption-prompts.json").read_bytes() == second_file
+
+    controls["refine_system_prompt"].setPlainText("Keep my refine experiment.")
+    controls["refine_user_prompt"].setPlainText("Keep my refine request.")
+    window.reset_system_prompt.click()
+    window.reset_user_prompt.click()
+    assert controls["refine_system_prompt"].toPlainText() == "Keep my refine experiment."
+    assert controls["refine_user_prompt"].toPlainText() == "Keep my refine request."
+    assert not window.test_errors
+
+
+@pytest.mark.parametrize(("system", "user"), [("Grammar only.\nKeep meaning.", "Polish wording."), ("", "")])
+def test_refine_prompts_round_trip_between_projects_and_app_reopen(window, qt_app, tmp_path, system, user):
+    first = DatasetProject.create(tmp_path / "refine-round-trip-first")
+    second = DatasetProject.create(tmp_path / "refine-round-trip-second")
+    window.set_project(first)
+    window.caption_form.set_values({"refine_system_prompt": system, "refine_user_prompt": user,
+                                    "system_prompt": "Independent normal system.", "user_prompt": "Independent normal user."})
+    assert window.save_caption_settings()
+    expected = window.caption_form.values()
+    window.set_project(second)
+    window.caption_form.set_values({"refine_system_prompt": "Second system.", "refine_user_prompt": "Second user."})
+    second_expected = window.caption_form.values()
+    window.set_project(first)
+    assert window.caption_form.values() == expected
+    window.close()
+    restored = desktop.Window()
+    try:
+        assert restored.caption_form.values() == expected
+        restored.set_project(second)
+        assert restored.caption_form.values() == second_expected
+        restored.set_project(first)
+        assert restored.caption_form.values() == expected
+    finally:
+        restored.close()
+        qt_app.processEvents()
+    assert not window.test_errors
+
+
+@pytest.mark.parametrize("name", ["refine_system_prompt", "refine_user_prompt"])
+def test_refine_prompt_editor_autosaves_only_the_current_project(window, qt_app, tmp_path, name):
+    project = DatasetProject.create(tmp_path / "refine-autosave")
+    window.set_project(project)
+    settings_file = project.root / "caption-prompts.json"
+    before = json.loads(settings_file.read_text())
+    app_settings = desktop.load_settings()
+    editor = window.caption_form.controls[name]
+    editor.setPlainText("My refinement experiment.\nPreserve existing detail.")
+    wait_until(qt_app, lambda: json.loads(settings_file.read_text())[name] == editor.toPlainText())
+    after = json.loads(settings_file.read_text())
+    expected = before | {name: editor.toPlainText()}
+    expected["prompt_presets"] = {key: dict(value) for key, value in before["prompt_presets"].items()}
+    expected["prompt_presets"][window._prompt_preset][name] = editor.toPlainText()
+    assert after == expected
+    assert desktop.load_settings() == app_settings
+    assert not window.test_errors
+
+
+def test_legacy_caption_settings_read_without_changes_and_use_separate_refine_defaults(window, tmp_path):
+    from sdxl_trainer.project_prompts import load_project_caption_settings
+    project = DatasetProject.create(tmp_path / "legacy-refine-defaults")
+    path = project.root / "caption-prompts.json"
+    legacy = {"system_prompt": "Keep my caption system.", "user_prompt": "Keep my caption request.",
+              "temperature": 0.41}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    before = path.read_bytes()
+    loaded = load_project_caption_settings(project)
+    assert path.read_bytes() == before
+    assert {key: loaded[key] for key in legacy} == legacy
+    window.set_project(project)
+    values = window.caption_form.values()
+    assert {key: values[key] for key in legacy} == legacy
+    defaults = desktop.CaptionConfig()
+    assert values["refine_system_prompt"] == defaults.refine_system_prompt
+    assert values["refine_user_prompt"] == defaults.refine_user_prompt
     assert not window.test_errors
 
 
@@ -936,7 +962,7 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
     assert save.isEnabled()
     current = window.caption_form.values()
     assert {name: current[name] for name in shared_paths} == shared_paths
-    assert current["trim_generated_captions"] is True
+    assert "trim_generated_captions" not in current
     project_file = first / "caption-prompts.json"
     original_project_settings = project_file.read_bytes()
     machine_paths = {
@@ -946,7 +972,6 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
     }
     window.caption_form.set_values({
         **machine_paths,
-        "trim_generated_captions": False,
         "temperature": 0.61,
         "max_tokens": 640,
         "system_prompt": "Describe the first project's style.",
@@ -963,16 +988,16 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
 
     settings_before = desktop.load_settings()
     save.click()
-    assert json.loads(project_file.read_text()) == expected_first
+    assert caption_settings_values(project_file) == expected_first
     assert desktop.load_settings() == settings_before
 
     window.new_project()
     second = window.project.root
     current = window.caption_form.values()
-    assert current["trim_generated_captions"] is True
+    assert "trim_generated_captions" not in current
     assert current["temperature"] == desktop.CaptionConfig().temperature
     assert current["max_tokens"] == desktop.CaptionConfig().max_tokens
-    assert current["system_prompt"] == desktop.default_prompts()["system_prompt"]
+    assert current["system_prompt"] == desktop.default_prompts("description")["system_prompt"]
     assert {key: current[key] for key in shared_paths} == shared_paths
     window.caption_form.set_values({
         "server_executable": "/local/llama-server-b",
@@ -985,16 +1010,13 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
     })
     expected_second = window.caption_form.values()
     save.click()
-    assert json.loads((second / "caption-prompts.json").read_text()) == expected_second
+    assert caption_settings_values(second / "caption-prompts.json") == expected_second
 
     window.set_project(DatasetProject.open(first))
     assert window.caption_form.values() == expected_first
     window.set_project(DatasetProject.open(second))
     assert window.caption_form.values() == expected_second
     assert {name: field.value() for name, field in window.shared_caption_paths.items()} == shared_paths
-
-    window.caption_form.controls["trim_generated_captions"].setChecked(False)
-    expected_second["trim_generated_captions"] = False
     window.close()
     restored = desktop.Window()
     try:
@@ -1013,6 +1035,8 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
 def test_legacy_caption_settings_migrate_only_to_last_project(qt_app, tmp_path, monkeypatch, has_local_prompts):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    errors = []
+    monkeypatch.setattr(desktop.Window, "error", lambda self, text: errors.append(str(text)))
     first = DatasetProject.create(tmp_path / "last-project")
     second = DatasetProject.create(tmp_path / "other-project")
     prompts = {"system_prompt": "My previous custom system", "user_prompt": "My previous custom request"}
@@ -1021,7 +1045,7 @@ def test_legacy_caption_settings_migrate_only_to_last_project(qt_app, tmp_path, 
         "model_path": str(tmp_path / "configured-model.gguf"),
         "mmproj_path": str(tmp_path / "configured-projector.gguf"),
     }
-    legacy = {**prompts, **legacy_paths, "trim_generated_captions": False, "temperature": 0.47}
+    legacy = {**prompts, **legacy_paths, "temperature": 0.47}
     if has_local_prompts:
         prompts = {"system_prompt": "Local system prompt", "user_prompt": "Local user prompt"}
         (first.root / "caption-prompts.json").write_text(json.dumps(prompts), encoding="utf-8")
@@ -1034,21 +1058,21 @@ def test_legacy_caption_settings_migrate_only_to_last_project(qt_app, tmp_path, 
         assert instance.project.root == first.root
         current = instance.caption_form.values()
         assert {key: current[key] for key in prompts} == prompts
-        assert current["trim_generated_captions"] is False
+        assert "trim_generated_captions" not in current
         assert current["temperature"] == legacy["temperature"]
         assert {name: current[name] for name in legacy_paths} == legacy_paths
         assert {name: field.value() for name, field in instance.shared_caption_paths.items()} == legacy_paths
         instance.set_project(second)
         current = instance.caption_form.values()
-        assert current["system_prompt"] == desktop.default_prompts()["system_prompt"]
-        assert current["user_prompt"] == desktop.default_prompts()["user_prompt"]
-        assert current["trim_generated_captions"] is True
+        assert current["system_prompt"] == desktop.default_prompts("description")["system_prompt"]
+        assert current["user_prompt"] == desktop.default_prompts("description")["user_prompt"]
+        assert "trim_generated_captions" not in current
         assert current["temperature"] == desktop.CaptionConfig().temperature
         assert {name: current[name] for name in legacy_paths} == legacy_paths
         instance.set_project(first)
         current = instance.caption_form.values()
         assert {key: current[key] for key in prompts} == prompts
-        assert current["trim_generated_captions"] is False
+        assert "trim_generated_captions" not in current
         assert current["temperature"] == legacy["temperature"]
         settings = desktop.load_settings()
         assert "caption" not in settings
@@ -1056,12 +1080,13 @@ def test_legacy_caption_settings_migrate_only_to_last_project(qt_app, tmp_path, 
     finally:
         instance.close()
         qt_app.processEvents()
+    assert not errors, errors
 
 
 def test_remove_selected_images_from_draft_updates_preview_and_preserves_sources(window, qt_app, tmp_path, monkeypatch):
     project, originals = imported_project(tmp_path, 3)
     for entry in project.entries:
-        project.save_caption(entry.id, f"Caption {entry.id}")
+        project.save_caption_body(entry.id, "description", f"Caption {entry.id}")
     expected_preview = desktop.QImageReader(str(project.image_path(2))).read()
     window.set_project(project)
     window.images.item(0).setSelected(True)
@@ -1074,7 +1099,7 @@ def test_remove_selected_images_from_draft_updates_preview_and_preserves_sources
     assert window.entry_id == 1 and window.caption.toPlainText() == "Caption 2"
     assert window.loaded_pixmap.toImage() == expected_preview.convertToFormat(window.loaded_pixmap.toImage().format())
     assert window.save_caption()
-    assert project.caption_text(1) == "Caption 2"
+    assert project.caption_body(1, "description") == "Caption 2"
     assert all(path.exists() for path in originals)
     assert not (project.image_dir / "Img-2.png").exists()
     assert not (project.image_dir / "Img-3.txt").exists()
@@ -1089,188 +1114,100 @@ def test_cancel_remove_keeps_images_and_caption(window, tmp_path, monkeypatch):
     assert len(project.entries) == 1 and project.image_path(1).is_file()
 
 
-def test_generated_caption_auto_trim_reuses_tokenizers_and_preserves_incomplete_warning(
-        window, qt_app, tmp_path, monkeypatch):
-    from sdxl_trainer.captioning import CaptionResult
 
-    project, _ = imported_project(tmp_path)
+
+
+
+
+
+
+
+
+
+@pytest.mark.parametrize("new_partial", [False, True])
+def test_generation_preserves_incomplete_status_for_retained_existing_text(
+        window, qt_app, tmp_path, monkeypatch, new_partial):
+    from sdxl_trainer.captioning import CaptionResult
+    project, _ = imported_project(tmp_path, 1)
+    project.save_generated_bodies(1, {"description": "Existing partial caption"}, "Description: " + "Existing context full")
     window.set_project(project)
     monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
-    monkeypatch.setattr(window, "request_token_count", lambda: None)
-    model = tmp_path / "local-model"
-    (model / "tokenizer").mkdir(parents=True)
-    (model / "tokenizer_2").mkdir()
-    window.model_field.set_value(model)
-    control = window.caption_form.controls["trim_generated_captions"]
-    assert control.isChecked()
-    assert window.save_settings()
-    assert json.loads((project.root / "caption-prompts.json").read_text())["trim_generated_captions"] is True
-
-    captions = ["Long generated text " * 80, "Partial generated text " * 80]
-    shortened = ["Long generated text", "Partial generated text"]
-    calls = []
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
-
-    class Counter:
-        def __init__(self, python, path):
-            assert python == window.runtime.value()
-            assert path == str(model)
-            calls.append("load")
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            calls.append("close")
-
-        def truncate(self, caption):
-            calls.append(caption)
-            return shortened[captions.index(caption)]
-
-    class Server:
-        def __init__(self, config):
-            self.index = 0
-
-        def start(self, cancel):
-            assert calls == ["load"]
-            calls.append("start")
-
-        def caption(self, path, cancel):
-            index = self.index
-            self.index += 1
-            return CaptionResult(captions[index], index == 1, "Context full" if index == 1 else "")
-
-        def stop(self):
-            pass
-
-    monkeypatch.setattr(desktop, "RemoteTokenCounter", Counter)
-    monkeypatch.setattr(desktop, "CaptionServer", Server)
-    window.auto_caption(True)
-    wait_until(qt_app, lambda: window.task is None)
-    assert not window.test_errors
-    assert calls == ["load", "start", *captions, "close"]
-    saved = DatasetProject.open(project.root)
-    assert [saved.caption_text(i) for i in (1, 2)] == shortened
-    assert window.caption.toPlainText() == shortened[0]
-    assert [entry.id for entry in saved.incomplete_captions()] == [2]
-    assert warnings and "Img-2.png: Context full" in warnings[0][2]
-
-
-def test_generated_caption_auto_trim_off_keeps_long_caption_without_tokenizers(
-        window, qt_app, tmp_path, monkeypatch):
-    project, _ = imported_project(tmp_path, 1)
-    window.set_project(project)
-    monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
-    window.caption_form.controls["trim_generated_captions"].setChecked(False)
-    assert window.save_settings()
-    assert json.loads((project.root / "caption-prompts.json").read_text())["trim_generated_captions"] is False
-    restored = desktop.Window()
-    try:
-        assert not restored.caption_form.controls["trim_generated_captions"].isChecked()
-    finally:
-        restored.close()
-        qt_app.processEvents()
-    long_caption = ("Detailed generated caption. " * 80).strip()
 
     class Server:
         def __init__(self, config): pass
         def start(self, cancel): pass
-        def caption(self, path, cancel): return long_caption
         def stop(self): pass
+        def caption(self, path, cancel):
+            return CaptionResult("New description", new_partial, "New context full" if new_partial else "")
 
-    def unexpected_counter(*args, **kwargs):
-        pytest.fail("Captioning without auto-trim should not open tokenizers")
-
-    monkeypatch.setattr(desktop, "RemoteTokenCounter", unexpected_counter)
     monkeypatch.setattr(desktop, "CaptionServer", Server)
-    window.auto_caption(False)
+    window.auto_caption(False, append=True)
     wait_until(qt_app, lambda: window.task is None)
+    pending = DatasetProject.open(project.root).incomplete_captions()
+    assert len(pending) == 1 and pending[0].id == 1
+    assert "Existing context full" in pending[0].caption_incomplete_reason
+    if new_partial:
+        assert "New context full" in pending[0].caption_incomplete_reason
+    assert "Existing partial caption" in project.caption_body(1, "description")
+    assert "New description" in project.caption_body(1, "description")
+    assert warnings and "Existing context full" in warnings[-1][2]
     assert not window.test_errors
-    assert project.caption_text(1) == window.caption.toPlainText() == long_caption
 
 
-def test_generated_caption_auto_trim_requires_a_base_model(window, tmp_path, monkeypatch):
-    project, _ = imported_project(tmp_path, 1)
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_append_caption_failure_or_cancel_keeps_completed_combination_and_remaining_tags(
+        window, qt_app, tmp_path, monkeypatch, cancelled):
+    from sdxl_trainer.captioning import CaptionCancelled
+    project, _ = imported_project(tmp_path, 2)
+    for image_id in (1, 2):
+        project.save_caption_body(image_id, "description", f"Website tags {image_id}")
     window.set_project(project)
+    window.images.selectAll()
     monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
-    window.model_field.set_value("")
-
-    window.auto_caption(False)
-    assert window.task is None
-    assert project.caption_text(1) == ""
-    assert window.test_errors and "base model" in window.test_errors[0].lower()
-
-
-@pytest.mark.parametrize(
-    ("modifier", "end_row", "selected_rows", "trim"),
-    [
-        (Qt.KeyboardModifier.ControlModifier, 0, [0, 2], True),
-        (Qt.KeyboardModifier.ShiftModifier, 1, [1, 2], False),
-    ],
-    ids=["ctrl-click-trim", "shift-click-full-caption"],
-)
-def test_caption_selected_processes_highlighted_images_in_draft_order(
-        window, qt_app, tmp_path, monkeypatch, modifier, end_row, selected_rows, trim):
-    project, _ = imported_project(tmp_path, 4)
-    original = {entry.id: f"Existing caption {entry.id}." for entry in project.entries}
-    for image_id, caption in original.items():
-        project.save_caption(image_id, caption)
-    monkeypatch.setattr(window, "request_token_count", lambda: None)
-    monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
-    window.set_project(project)
-    window.model_field.set_value(tmp_path / "local-model")
-    window.caption_form.controls["trim_generated_captions"].setChecked(trim)
-    qt_app.processEvents()
-    # Click from a later image back toward the start to test draft ordering.
-    for row, keys in [(2, Qt.KeyboardModifier.NoModifier), (end_row, modifier)]:
-        position = window.images.visualItemRect(window.images.item(row)).center()
-        QTest.mouseClick(window.images.viewport(), Qt.MouseButton.LeftButton, keys, position)
-    assert sorted(window.images.row(item) for item in window.images.selectedItems()) == selected_rows
-    assert window.images.currentRow() == end_row
-    targets = [project.entries[row] for row in selected_rows]
-    generated = {entry.image: f"Generated {entry.image}" + " detailed description" * 80 for entry in targets}
-    expected = dict(original)
-    expected.update({entry.id: f"Generated {entry.image}" if trim else generated[entry.image] for entry in targets})
-    server_calls, trim_calls = [], []
 
     class Server:
         def __init__(self, config): pass
-        def start(self, cancel): server_calls.append("start")
+        def start(self, cancel): pass
+        def stop(self): pass
         def caption(self, path, cancel):
-            server_calls.append(path.name)
-            return generated[path.name]
-        def stop(self): server_calls.append("stop")
-
-    class Counter:
-        def __init__(self, python, model):
-            assert trim
-            assert model == str(tmp_path / "local-model")
-            trim_calls.append("load")
-        def __enter__(self): return self
-        def __exit__(self, *_): trim_calls.append("close")
-        def truncate(self, caption):
-            trim_calls.append(caption)
-            return caption.split(" detailed description", 1)[0]
+            if path.name == "Img-2.png":
+                if cancelled:
+                    cancel.set()
+                    raise CaptionCancelled("Captioning cancelled")
+                raise CaptionError("Simulated second-image failure")
+            return "Generated first description"
 
     monkeypatch.setattr(desktop, "CaptionServer", Server)
-    monkeypatch.setattr(desktop, "RemoteTokenCounter", Counter)
-    button = next(button for button in window.findChildren(QPushButton) if button.text() == "Caption selected")
-    button.click()
+    window.auto_caption(False, append=True)
     wait_until(qt_app, lambda: window.task is None)
+    assert project.caption_body(1, "description") == "Website tags 1, Generated first description"
+    assert project.caption_body(2, "description") == "Website tags 2"
+    assert window.caption.toPlainText() == project.caption_body(1, "description")
+    assert window.save_caption()
+    assert project.caption_body(1, "description") == "Website tags 1, Generated first description"
 
+
+
+
+def test_refine_selected_cancellation_and_blank_selection_preserve_captions(window, tmp_path, monkeypatch):
+    project, _ = imported_project(tmp_path, 1)
+    window.set_project(project)
+    window.auto_caption(False, refine=True)
+    assert window.task is None
+    assert "No unlocked captions" in window.status.text()
+    window.caption.setPlainText("Keep this description.")
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Cancel)
+    window.refine_captions_button.click()
+    assert window.task is None
+    assert project.caption_body(1, "description") == "Keep this description."
     assert not window.test_errors
-    assert server_calls == ["start", *(entry.image for entry in targets), "stop"]
-    assert trim_calls == (["load", *generated.values(), "close"] if trim else [])
-    assert {entry.id: project.caption_text(entry.id) for entry in project.entries} == expected
-    assert sorted(window.images.row(item) for item in window.images.selectedItems()) == selected_rows
-    assert window.images.currentRow() == end_row
-    assert window.caption.toPlainText() == expected[project.entries[end_row].id]
 
 
 def test_caption_selected_without_highlighted_images_does_not_start(window, tmp_path, monkeypatch):
     project, _ = imported_project(tmp_path, 1)
-    project.save_caption(1, "Keep this caption.")
+    project.save_caption_body(1, "description", "Keep this caption.")
     window.set_project(project)
     window.images.clearSelection()
     assert window.images.currentRow() == 0
@@ -1282,15 +1219,14 @@ def test_caption_selected_without_highlighted_images_does_not_start(window, tmp_
     window.auto_caption(False)
 
     assert window.task is None
-    assert project.caption_text(1) == "Keep this caption."
-    assert "select" in window.status.text().lower() and "image" in window.status.text().lower()
+    assert project.caption_body(1, "description") == "Keep this caption."
+    assert "selection" in window.status.text().lower()
     assert not window.test_errors
 
 
 def test_failed_caption_batch_reloads_completed_caption_before_any_save(window, qt_app, tmp_path, monkeypatch):
     project, _ = imported_project(tmp_path)
     window.set_project(project)
-    window.caption_form.controls["trim_generated_captions"].setChecked(False)
     monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
 
     class Server:
@@ -1312,14 +1248,13 @@ def test_failed_caption_batch_reloads_completed_caption_before_any_save(window, 
     assert "Simulated second-image failure" in window.test_errors[0]
     assert window.caption.toPlainText() == "Authoritative generated caption."
     window.save_caption()
-    assert project.caption_text(1) == "Authoritative generated caption."
-    assert project.caption_text(2) == ""
+    assert project.caption_body(1, "description") == "Authoritative generated caption."
+    assert project.caption_body(2, "description") == ""
 
 
 def test_caption_limit_saves_available_text_and_reports_incomplete(window, qt_app, tmp_path, monkeypatch):
     project, _ = imported_project(tmp_path, 1)
     window.set_project(project)
-    window.caption_form.controls["trim_generated_captions"].setChecked(False)
     monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
@@ -1337,8 +1272,9 @@ def test_caption_limit_saves_available_text_and_reports_incomplete(window, qt_ap
     monkeypatch.setattr(desktop, "CaptionServer", Server)
     window.auto_caption(False)
     wait_until(qt_app, lambda: window.task is None)
-    assert project.caption_text(1) == "Available generated caption"
-    assert "could not finish automatically" in window.status.text()
+    assert project.caption_body(1, "description") == "Available generated caption"
+    assert project.entries[0].caption_incomplete_reason
+    assert "⚠" in window.images.item(0).text()
     assert warnings and "available text was saved" in warnings[0][2].lower()
     assert "Img-1.png" in warnings[0][2] and "Context capacity was reached." in warnings[0][2]
 
@@ -1348,7 +1284,6 @@ def test_caption_batch_identifies_only_unfinished_images(window, qt_app, tmp_pat
     from sdxl_trainer.captioning import CaptionResult
     project, _ = imported_project(tmp_path, 2)
     window.set_project(project)
-    window.caption_form.controls["trim_generated_captions"].setChecked(False)
     monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
@@ -1364,8 +1299,8 @@ def test_caption_batch_identifies_only_unfinished_images(window, qt_app, tmp_pat
     monkeypatch.setattr(desktop, "CaptionServer", Server)
     window.auto_caption(True)
     wait_until(qt_app, lambda: window.task is None)
-    assert project.caption_text(1) == project.caption_text(2) == "Saved text"
-    assert warnings and "Img-2.png: Context full" in warnings[0][2]
+    assert project.caption_body(1, "description") == project.caption_body(2, "description") == "Saved text"
+    assert warnings and "Img-2.png" in warnings[0][2] and "Context full" in warnings[0][2]
     assert "Img-1.png:" not in warnings[0][2]
 
 
@@ -1375,7 +1310,6 @@ def test_caption_batch_failure_keeps_prior_partial_marked_and_visible(window, qt
     from sdxl_trainer.dataset import DatasetProject
     project, _ = imported_project(tmp_path, 2)
     window.set_project(project)
-    window.caption_form.controls["trim_generated_captions"].setChecked(False)
     monkeypatch.setattr(desktop.CaptionConfig, "validate", lambda self: [])
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
@@ -1394,21 +1328,21 @@ def test_caption_batch_failure_keeps_prior_partial_marked_and_visible(window, qt
     monkeypatch.setattr(desktop, "CaptionServer", Server)
     window.auto_caption(True)
     wait_until(qt_app, lambda: window.task is None)
-    wait_until(qt_app, lambda: any("Img-1.png: Context full" in call[2] for call in warnings))
+    wait_until(qt_app, lambda: any("Img-1.png" in call[2] and "Context full" in call[2] for call in warnings))
     assert DatasetProject.open(project.root).incomplete_captions()[0].image == "Img-1.png"
     assert "⚠" in window.images.item(0).text()
-    assert project.caption_text(1) == "Saved partial"
+    assert project.caption_body(1, "description") == "Saved partial"
 
 
 def test_incomplete_warning_lists_every_image(window, qt_app, tmp_path, monkeypatch):
     project, _ = imported_project(tmp_path, 11)
     for entry in project.entries:
-        project.save_generated_caption(entry.id, "partial", "Limit reached")
+        project.save_generated_bodies(entry.id, {"description": "partial"}, "Description: Limit reached")
     window.set_project(project)
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
     window.finalize()
-    assert all(f"Img-{i}.png: Limit reached" in warnings[0][2] for i in range(1, 12))
+    assert all(f"Img-{i}.png: Description: Limit reached" in warnings[0][2] for i in range(1, 12))
     assert "⚠" in window.images.item(0).text()
 
 
@@ -1416,24 +1350,9 @@ def test_incomplete_warning_lists_every_image(window, qt_app, tmp_path, monkeypa
 def test_finalize_selects_bucket_exports_and_chooser_restores_selection(window, qt_app, tmp_path, monkeypatch, select_all):
     project, _ = imported_project(tmp_path, 2)
     for entry in project.entries:
-        project.save_caption(entry.id, "A reviewed image caption.")
+        project.save_caption_body(entry.id, "description", "A reviewed image caption.")
+        project.save_caption_body(entry.id, "tags", "Test image")
     window.set_project(project)
-    monkeypatch.setattr(desktop.Window, "request_token_count", lambda self: None)
-    window.model_field.set_value(tmp_path / "local-model")
-
-    class Counter:
-        metadata = {"max_length": 77, "special_tokens_included": True,
-                    "tokenizer_sha256": "a" * 64, "tokenizer_2_sha256": "b" * 64}
-        def __init__(self, python, model):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *_):
-            pass
-        def count(self, text):
-            return TokenCounts(8, 9)
-
-    monkeypatch.setattr(desktop, "RemoteTokenCounter", Counter)
     window.finalize()
     wait_until(qt_app, lambda: window.task is None)
     datasets = project.finalized_datasets()
@@ -1441,7 +1360,7 @@ def test_finalize_selects_bucket_exports_and_chooser_restores_selection(window, 
     for path in datasets:
         manifest = verify_finalized(path)
         assert path.parent == project.root / "finalized/Dataset-1"
-        assert manifest["tokenizers"] == Counter.metadata
+        assert manifest["tokenizers"] == window.local_counter.metadata
         entry, = manifest["entries"]
         assert path.name == f"{project.root.name}:{entry['width']}X{entry['height']}"
     assert window.training_controls["dataset_path"].value() == str(datasets[0])
@@ -1480,18 +1399,9 @@ def test_finalize_selects_bucket_exports_and_chooser_restores_selection(window, 
 
 def test_expanding_and_finalizing_preserves_earlier_snapshot(window, qt_app, tmp_path, monkeypatch):
     project, _ = imported_project(tmp_path, 1)
-    project.save_caption(1, "First caption.")
+    project.save_caption_body(1, "description", "First caption.")
+    project.save_caption_body(1, "tags", "Test image")
     window.set_project(project)
-    monkeypatch.setattr(window, "request_token_count", lambda: None)
-    window.model_field.set_value(tmp_path / "local-model")
-    class Counter:
-        metadata = {"max_length": 77, "special_tokens_included": True,
-                    "tokenizer_sha256": "a" * 64, "tokenizer_2_sha256": "b" * 64}
-        def __init__(self, *args): pass
-        def __enter__(self): return self
-        def __exit__(self, *_): pass
-        def count(self, text): return TokenCounts(8, 9)
-    monkeypatch.setattr(desktop, "RemoteTokenCounter", Counter)
     window.finalize()
     wait_until(qt_app, lambda: window.task is None)
     entry = project.entries[0]
@@ -1501,7 +1411,8 @@ def test_expanding_and_finalizing_preserves_earlier_snapshot(window, qt_app, tmp
     image = tmp_path / "additional.jpg"
     Image.new("RGB", (120, 80), "red").save(image)
     project.import_images([image])
-    project.save_caption(2, "Second caption.")
+    project.save_caption_body(2, "description", "Second caption.")
+    project.save_caption_body(2, "tags", "Test image")
     window.finalize()
     wait_until(qt_app, lambda: window.task is None)
     second = project.root / "finalized/Dataset-2" / bucket
@@ -1584,25 +1495,6 @@ def test_purge_requires_exact_confirmation_and_preserves_external_files(window, 
     assert desktop.load_settings()["last_project"] == ""
 
 
-def test_new_project_restores_trim_default_after_purge_in_same_window(window, qt_app, monkeypatch):
-    replies = iter([("First project", True), ("First project", True), ("Fresh project", True)])
-    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: next(replies))
-    window.new_project()
-    previous = window.project.root
-    trim = window.caption_form.controls["trim_generated_captions"]
-    trim.setChecked(False)
-    window.save_settings()
-    assert json.loads((previous / "caption-prompts.json").read_text())["trim_generated_captions"] is False
-
-    window.purge_project()
-    wait_until(qt_app, lambda: window.project is None and window.task is None)
-    assert not previous.exists()
-
-    window.new_project()
-    assert window.project.root.name == "Fresh project"
-    assert trim.isChecked()
-    assert json.loads((window.project.root / "caption-prompts.json").read_text())["trim_generated_captions"] is True
-    assert not window.test_errors
 
 
 def test_training_launch_records_are_stored_inside_project(window, tmp_path, monkeypatch):
@@ -1750,7 +1642,7 @@ def test_reset_all_training_settings_keeps_paths_and_saves_project_defaults(
 
     window.set_project(project)
     assert reset.isEnabled()
-    window.caption_form.set_values({"temperature": 0.61, "trim_generated_captions": False})
+    window.caption_form.set_values({"temperature": 0.61})
     assert window.save_caption_settings()
     caption_settings = project.root / "caption-prompts.json"
     caption_before = caption_settings.read_bytes()
@@ -1775,7 +1667,6 @@ def test_reset_all_training_settings_keeps_paths_and_saves_project_defaults(
         "train_text_encoder": True,
         "train_vae": True,
         "seed": 137,
-        "caption_mode": "native",
     }
     method = window.training_controls["mode"]
     for form in window.training_forms:
@@ -1827,6 +1718,8 @@ def test_legacy_training_settings_migrate_only_to_last_project(qt_app, tmp_path,
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setattr(desktop.Window, "request_token_count", lambda self: None)
+    errors = []
+    monkeypatch.setattr(desktop.Window, "error", lambda self, text: errors.append(str(text)))
     first = DatasetProject.create(tmp_path / "last-project")
     second = DatasetProject.create(tmp_path / "other-project")
     model = {"model_path": str(tmp_path / "base-model"), "model_variant": "fp16"}
@@ -1877,6 +1770,7 @@ def test_legacy_training_settings_migrate_only_to_last_project(qt_app, tmp_path,
     finally:
         instance.close()
         qt_app.processEvents()
+    assert not errors, errors
 
 
 def test_legacy_training_profile_uses_resume_checkpoint_run_for_missing_output(window, tmp_path, monkeypatch):
@@ -2364,25 +2258,6 @@ for line in sys.stdin:
 '''
 
 
-def test_real_local_token_process_updates_editor_counts(window, qt_app, tmp_path):
-    project, _ = imported_project(tmp_path, 1)
-    project.save_caption(1, "three caption words")
-    window.set_project(project)
-    executable = fake_token_python(tmp_path, TOKEN_PROTOCOL)
-    window.runtime.set_value(executable)
-    window.model_field.set_value(tmp_path / "local-model")
-    wait_until(qt_app, lambda: "CLIP-L 5 tokens" in window.tokens_label.text())
-    assert "CLIP-G 6 tokens" in window.tokens_label.text()
-    window.caption.setPlainText("changed caption")
-    wait_until(qt_app, lambda: "CLIP-L 4 tokens" in window.tokens_label.text())
-    assert "CLIP-G 5 tokens" in window.tokens_label.text()
-    window.caption.setPlainText(" ".join(["word"] * 155))
-    wait_until(qt_app, lambda: "CLIP-L 157 tokens" in window.tokens_label.text())
-    assert "CLIP-G 158 tokens" in window.tokens_label.text()
-    assert "3 × 77-token windows" in window.tokens_label.text()
-    window.stop_tokens()
-    assert window.token_process is None
-    assert not window.test_errors
 
 
 def test_remote_counter_preserves_metadata_and_real_protocol(tmp_path):

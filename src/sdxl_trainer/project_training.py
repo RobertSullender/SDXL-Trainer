@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 TRAINING_SETTINGS_FILE = "training-settings.json"
-SHARED_TRAINING_FIELDS = ("model_path", "model_variant", "dataset_path")
+SHARED_TRAINING_FIELDS = ("model_path", "model_variant", "dataset_path", "caption_policy")
 _TRAINING_MODES = frozenset(TrainingConfig.__dataclass_fields__["mode"].metadata["choices"])
 _PROFILE_FIELDS = TrainingConfig.__dataclass_fields__.keys() - {*SHARED_TRAINING_FIELDS, "mode"}
 
@@ -94,6 +94,16 @@ def load_project_training_profiles(
         raise ValueError("Project training settings must be a JSON object.")
     profiles = values.pop("mode_profiles", {})
     branch_outputs = values.pop("suggested_branch_outputs", {})
+    # Project preferences are editable drafts, not exact-resume state. Drop the
+    # removed control while preserving all paths and other user selections.
+    values.pop("caption_mode", None)
+    if values.get("caption_policy") == "standard":
+        values["caption_policy"] = "description"
+    if isinstance(profiles, dict):
+        for profile in profiles.values():
+            if isinstance(profile, dict):
+                profile.pop("caption_mode", None)
+                profile.pop("caption_policy", None)
     config = TrainingConfig.from_dict(values)
     profiles = _validate_profiles(config.mode, profiles)
     for profile in profiles.values():

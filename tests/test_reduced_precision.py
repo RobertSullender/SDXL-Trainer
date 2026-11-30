@@ -149,7 +149,7 @@ def test_tiny_cuda_variant_only_training_all_components(tmp_path, monkeypatch, t
     baseline={name:{key:value.detach().clone() for key,value in getattr(baseline_pipeline,name).state_dict().items()} for name in ('unet','text_encoder','text_encoder_2','vae')}
     del baseline_pipeline,base_vae
     image=tmp_path/'source.png';Image.new('RGB',(64,64),'purple').save(image)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_caption(1,'a')
+    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized=project.finalize_in_project(TokenCounter.from_model(tiny_variant_only))
     run=tmp_path/'run'
     config=legacy_training_config(model_path=str(tiny_variant_only),dataset_path=str(finalized),output_dir=str(run),mode=mode,
@@ -211,13 +211,22 @@ def test_scaled_overflow_retries_same_batch_and_restores_checkpoint_state(tmp_pa
     paths=[]
     for index,color in enumerate(('purple','green')):
         path=tmp_path/f'original-{index}.png';Image.new('RGB',(64,64),color).save(path);paths.append(path)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images(paths)
-    for i in (1,2):project.save_caption(i,'a')
-    finalized=project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
-    base=dict(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),mode='full',
+    project=dataset.DatasetProject.create(tmp_path/'project')
+    project.caption_counter=TokenCounter.from_model(tiny_sdxl_model)
+    project.import_images(paths)
+    for i in (1,2):
+        project.save_generated_bodies(i, {'description':' '.join(['a']*i),'tags':' '.join(['a']*(i+2))})
+    finalized=project.finalize_in_project(project.caption_counter)
+    visits=[];original_select=worker.selected_bodies
+    def select(document,policy,epoch=0):
+        selected=original_select(document,policy,epoch)
+        visits.append((epoch,document.description,selected))
+        return selected
+    monkeypatch.setattr(worker,'selected_bodies',select)
+    base=dict(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),mode='full',caption_policy='alternate',
               model_precision='fp32',precision='fp32',vae_precision='fp16',train_text_encoder=True,
               train_vae=True,device='cpu',optimizer='adamw_disk',optimizer_update_device='cpu',
-              loss_scale_growth_interval=10,batch_size=1,gradient_accumulation_steps=1,
+              loss_scale_growth_interval=10,batch_size=1,gradient_accumulation_steps=3,
               max_steps=2,save_every=1,warmup_steps=0,learning_rate=.001,vae_lr=.001)
     original_factory=disk_optimizer.create_disk_adamw; calls={'overflow':0}
     def intercept(*args,**kwargs):
@@ -241,6 +250,8 @@ def test_scaled_overflow_retries_same_batch_and_restores_checkpoint_state(tmp_pa
     ckpt=run/'checkpoints/step-00000001'
     state=torch.load(ckpt/'rng.pt',map_location='cpu',weights_only=True)
     assert calls['overflow']==1 and state['loss_scaler']['scale']==64 and state['loss_scaler']['good_steps']==1
+    assert visits[:3]==visits[3:6]
+    assert [epoch for epoch,_,_ in visits[:3]]==[0,0,1]
     assert any(t=='status' and 'retrying the same images' in v.get('message','') for t,v in events)
     # A fresh run at the reduced scale must match the retried first step exactly.
     monkeypatch.setattr(disk_optimizer,'create_disk_adamw',original_factory)
@@ -274,7 +285,7 @@ def test_resume_rejects_unsafe_or_truncated_masters_and_bad_scaler_before_writin
     config=legacy_training_config(model_path=str(tmp_path/'model'),dataset_path=str(tmp_path/'dataset'),
                           output_dir=str(tmp_path/'new-run'),resume_from=str(checkpoint),mode='full',
                           model_precision='fp16',precision='fp16')
-    info={'version':1,'step':1,'epoch':0,'batch_cursor':0,'config':_config_identity(config),
+    info={'version':2,'step':1,'epoch':0,'batch_cursor':0,'config':_config_identity(config),
           'dataset_fingerprint':'data','model_fingerprint':'model','original_max_steps':config.max_steps}
     (checkpoint/'checkpoint.json').write_text(json.dumps(info))
     for name in ('unet.safetensors','optimizer/first_moment.bin','optimizer/second_moment.bin'):
@@ -316,15 +327,15 @@ def test_bf16_cpu_text_forward_and_backward_use_native_backend(tmp_path, monkeyp
         return report
     monkeypatch.setattr(worker,'preflight',tiny_preflight)
     monkeypatch.setattr(worker,'_STOP',False)
-    seen=[];original_encode=long_prompt.encode_long_prompt
+    seen=[];original_encode=long_prompt.encode_caption_body
     def check_backend(*args,**kwargs):
         seen.append(torch.backends.mkldnn.enabled)
         return original_encode(*args,**kwargs)
-    monkeypatch.setattr(long_prompt,'encode_long_prompt',check_backend)
+    monkeypatch.setattr(long_prompt,'encode_caption_body',check_backend)
     original=StableDiffusionXLPipeline.from_pretrained(str(tiny_variant_only),variant='fp16',torch_dtype=torch.bfloat16,local_files_only=True,use_safetensors=True)
     baseline={name:{k:v.clone() for k,v in getattr(original,name).state_dict().items()} for name in ('text_encoder','text_encoder_2')};del original
     image=tmp_path/'source.png';Image.new('RGB',(64,64),'purple').save(image)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_caption(1,'a')
+    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized=project.finalize_in_project(TokenCounter.from_model(tiny_variant_only))
     run=tmp_path/'run'
     config=legacy_training_config(model_path=str(tiny_variant_only),dataset_path=str(finalized),output_dir=str(run),
@@ -400,7 +411,7 @@ def test_bf16_named_variant_only_loads_and_trains(tmp_path, monkeypatch, tiny_sd
         return report
     monkeypatch.setattr(worker,'preflight',tiny_preflight);monkeypatch.setattr(worker,'_STOP',False)
     image=tmp_path/'one.png';Image.new('RGB',(64,64),'blue').save(image)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_caption(1,'a')
+    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized=project.finalize_in_project(TokenCounter.from_model(variant));run=tmp_path/'run'
     config=legacy_training_config(model_path=str(variant),dataset_path=str(finalized),output_dir=str(run),
       mode='full',model_variant='bf16',model_precision='bf16',precision='bf16',vae_precision=vae_dtype,cpu_text_precision=cpu_text_precision,
@@ -460,7 +471,7 @@ def test_cuda_frozen_text_is_saved_in_selected_weight_dtype(tmp_path,monkeypatch
         return result
     monkeypatch.setattr(worker,'preflight',tiny)
     image=tmp_path/'image.png';Image.new('RGB',(64,64),'red').save(image)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_caption(1,'a')
+    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images([image]);project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized=project.finalize_in_project(TokenCounter.from_model(tiny_variant_only));run=tmp_path/'run'
     config=legacy_training_config(model_path=str(tiny_variant_only),dataset_path=str(finalized),output_dir=str(run),
       mode='full',model_variant='fp16',model_precision=weight_dtype,precision=weight_dtype,vae_precision='fp32',

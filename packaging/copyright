@@ -28,6 +28,13 @@ The official CUDA 12.8 EULA is included as NVIDIA-CUDA-12.8-EULA.html.
 Only the redistributable cudart and cuBLAS shared libraries from the official
 llama.cpp CUDA runtime distribution are included; no NVIDIA driver is bundled.
 
+Hugging Face tokenizers 0.22.2
+Distributed under the Apache License, Version 2.0.
+Upstream source and license: https://github.com/huggingface/tokenizers/tree/v0.22.2
+The unmodified tokenizer package, distribution metadata and Apache-2.0.txt
+license are included. Only the local tokenizer engine is bundled; its optional
+Hub integration, Transformers and PyTorch are not part of the desktop runtime.
+
 Python, Pillow, Enchant/Hunspell and desktop system libraries are provided by
 Ubuntu dependencies under their respective licenses and copyright notices.
 Model weights are supplied locally by the user and are not distributed here.

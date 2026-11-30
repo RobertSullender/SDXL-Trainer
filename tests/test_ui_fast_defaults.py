@@ -32,7 +32,7 @@ def test_fast_preferences_migration_changes_only_performance_fields(mode):
                 "training_defaults_version": 1}
     assert settings == expected
     assert settings["caption"] == caption
-    assert settings["training"]["caption_mode"] == "chunked"
+    assert "caption_mode" not in settings["training"]
     # A later custom selection survives subsequent application launches.
     settings["training"]["optimizer"] = "sgd"
     assert not migrate_training_defaults(settings)
@@ -62,11 +62,10 @@ def test_startup_persists_only_fast_preferences_migration(qt_app, tmp_path, monk
 
 def test_fast_button_preserves_project_captions_caption_settings_and_experiment_fields(window, tmp_path):
     project, _ = imported_project(tmp_path, 1)
-    project.save_caption(1, "The complete original caption stays here.")
+    project.save_generated_bodies(1, {"description": "The complete original caption stays here.", "tags": "purple, square"})
     window.set_project(project)
     window.caption_form.set_values({
         "system_prompt": "Describe exactly what is visible.",
-        "trim_generated_captions": False,
         "temperature": 0.61,
     })
     window.shared_caption_paths["model_path"].set_value(tmp_path / "shared-caption-model.gguf")
@@ -75,6 +74,7 @@ def test_fast_button_preserves_project_captions_caption_settings_and_experiment_
         "model_path": str(tmp_path / "base"), "dataset_path": str(project.root / "finalized/Dataset-1"),
         "output_dir": str(project.root / "runs/Run-7"), "resume_from": "",
         "learning_rate": 0.0005, "text_encoder_lr": 0.0005, "vae_lr": 0.0005,
+        "caption_policy": "tags",
         "max_steps": 32200, "save_every": 32200, "seed": 123,
         "batch_size": 1, "gradient_accumulation_steps": 4, "max_grad_norm": 10.0,
     }
@@ -95,7 +95,7 @@ def test_fast_button_preserves_project_captions_caption_settings_and_experiment_
     assert (project.image_dir / "Img-1.txt").read_bytes() == caption_bytes
     assert (project.root / "project.json").read_bytes() == project_bytes
     assert window.caption_form.controls["system_prompt"].toPlainText() == "Describe exactly what is visible."
-    assert not window.caption_form.controls["trim_generated_captions"].isChecked()
+    assert "trim_generated_captions" not in window.caption_form.controls
     assert window.caption_form.controls["temperature"].value() == 0.61
     saved = json.loads((project.root / "training-settings.json").read_text())
     saved.pop("mode_profiles", None)
@@ -123,7 +123,6 @@ def test_mode_switch_restores_remembered_controls_and_keeps_selected_files(windo
         "train_text_encoder": True,
         "train_vae": True,
         "seed": 213,
-        "caption_mode": "native",
     }
     assert mode.currentText() == "lora"
     assert window.training_config().learning_rate == 1e-4
@@ -203,7 +202,7 @@ def test_large_image_list_loads_only_visible_scaled_thumbnails(window, qt_app, t
         image = f"Img-{number}.png"
         caption = f"Img-{number}.txt"
         Image.new("RGB", (512, 256), (number, 30, 80)).save(project.image_dir / image)
-        (project.image_dir / caption).write_text(f"Caption {number}")
+        (project.image_dir / caption).write_text(f"**Description**\nCaption {number}\n\n**Tags**\nPhoto")
         project.entries.append(DatasetEntry(number, image, caption, 512, 256, [512, 256], [0, 0],
                                            "crop", str(tmp_path / "original.png"), "test"))
     project.next_image_id = 121
@@ -227,7 +226,7 @@ def test_large_image_list_loads_only_visible_scaled_thumbnails(window, qt_app, t
     wait_until(qt_app, lambda: "Img-120.png" in loaded and not window.thumbnail_timer.isActive())
     assert len(loaded) < 35
     assert not window.images.item(119).icon().isNull()
-    assert project.caption_text(120) == "Caption 120"
+    assert project.caption_body(120, "description") == "Caption 120"
 
 
 def test_hidden_dataset_page_does_not_decode_thumbnails(window, qt_app, tmp_path, monkeypatch):

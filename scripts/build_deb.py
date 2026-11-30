@@ -21,6 +21,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 QT_VERSION = "6.10.2"
+TOKENIZERS_VERSION = "0.22.2"
 DEBIAN_DEPENDS = (
     "python3 (>= 3.10), python3-pil, libenchant-2-2, hunspell-en-us, "
     "libc6 (>= 2.35), libstdc++6, libgcc-s1, libgomp1, libgl1, libegl1, "
@@ -155,7 +156,66 @@ def bundle_qt(site_packages: Path, destination: Path) -> int:
     return sum(p.stat().st_size for p in destination.rglob("*") if p.is_file())
 
 
-def build(llama_dir: Path, qt_site_packages: Path, output: Path, version: str | None = None) -> Path:
+def default_tokenizers_path() -> Path:
+    """Find a local pinned tokenizer without importing any ML package."""
+    choices = sorted((ROOT / ".venv/lib").glob("python*/site-packages"))
+    spec = importlib.util.find_spec("tokenizers")
+    if spec and spec.origin:
+        choices.append(Path(spec.origin).parent.parent)
+    # The application's existing separate ML runtime may supply the small Rust
+    # tokenizer. Copy only that package, never its neighboring ML dependencies.
+    choices.extend(sorted((Path.home() / ".local/share/sdxl-trainer/runtime/lib").glob("python*/site-packages")))
+    for candidate in choices:
+        if ((candidate / "tokenizers").is_dir()
+                and (candidate / f"tokenizers-{TOKENIZERS_VERSION}.dist-info/METADATA").is_file()):
+            return candidate
+    raise ValueError(f"Pass --tokenizers-site-packages pointing to tokenizers=={TOKENIZERS_VERSION}.")
+
+
+def bundle_tokenizers(site_packages: Path, destination: Path) -> int:
+    """Bundle the pinned lightweight tokenizer and its upstream license.
+
+    This adds roughly 10 MiB of native code, not Torch, Transformers, weights or
+    a training runtime. The same engine enforces caption limits in the GUI.
+    """
+    root = site_packages.resolve()
+    package = root / "tokenizers"
+    metadata = root / f"tokenizers-{TOKENIZERS_VERSION}.dist-info"
+    info = metadata / "METADATA"
+    if not package.is_dir() or not info.is_file():
+        raise ValueError(f"Build requires pinned tokenizers=={TOKENIZERS_VERSION} and its distribution metadata.")
+    headers = info.read_text(encoding="utf-8")
+    if not re.search(rf"^Version: {re.escape(TOKENIZERS_VERSION)}\s*$", headers, re.MULTILINE):
+        raise ValueError("Tokenizer distribution does not match the pinned version.")
+    if not list(package.glob("tokenizers*.so")):
+        raise ValueError("Pinned tokenizers native extension is missing.")
+    has_license = any(path.is_file() and path.name.upper().startswith(("LICENSE", "COPYING"))
+                      for path in metadata.rglob("*"))
+    fallback_license = ROOT / "packaging/licenses/Apache-2.0.txt"
+    if not has_license and not fallback_license.is_file():
+        raise ValueError("Pinned tokenizers distribution must include its license, or supply packaging/licenses/Apache-2.0.txt.")
+    copied = 0
+    for directory in (package, metadata):
+        if not directory.resolve().is_relative_to(root):
+            raise ValueError("Tokenizer package escapes its site-packages directory.")
+        for source in sorted(directory.rglob("*")):
+            if not source.is_file() or "__pycache__" in source.parts or source.suffix == ".pyc" or source.name == "RECORD":
+                continue
+            if not source.resolve().is_relative_to(root):
+                raise ValueError("Tokenizer package file escapes its site-packages directory.")
+            _copy_file(source, destination / source.relative_to(root))
+            copied += source.stat().st_size
+    if not has_license:
+        # The upstream 0.22.2 wheel identifies Apache-2.0 in METADATA but does
+        # not carry a license file. Include the standard upstream license from
+        # the source package's notices without making the build use a network.
+        _copy_file(fallback_license, destination / metadata.name / "licenses/LICENSE")
+        copied += fallback_license.stat().st_size
+    return copied
+
+
+def build(llama_dir: Path, qt_site_packages: Path, output: Path, version: str | None = None,
+          tokenizers_site_packages: Path | None = None) -> Path:
     version = application_version() if version is None else version
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+~:-]*", version):
         raise ValueError("Invalid Debian package version.")
@@ -171,6 +231,7 @@ def build(llama_dir: Path, qt_site_packages: Path, output: Path, version: str | 
         shutil.copytree(ROOT / "src/sdxl_trainer", app / "src/sdxl_trainer",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         qt_bytes = bundle_qt(qt_site_packages, app / "lib")
+        tokenizers_bytes = bundle_tokenizers(tokenizers_site_packages or default_tokenizers_path(), app / "lib")
         shutil.copytree(llama_dir, app / "runtime/llama", symlinks=True)
         _copy_file(ROOT / "packaging/launcher", stage / "usr/bin/sdxl-trainer")
         (stage / "usr/bin/sdxl-trainer").chmod(0o755)
@@ -200,6 +261,7 @@ def build(llama_dir: Path, qt_site_packages: Path, output: Path, version: str | 
         _copy_file(ROOT / "packaging/postinst", stage / "DEBIAN/postinst")
         (app / "build-info.json").write_text(json.dumps({"version": version, "qt": QT_VERSION,
               "llama": "0.8.0/b11960", "cuda": "12.8", "qt_bytes": qt_bytes,
+              "tokenizers": TOKENIZERS_VERSION, "tokenizers_bytes": tokenizers_bytes,
               "training_runtime_bundled": False}, indent=2) + "\n")
         normalize_package_permissions(stage)
         subprocess.run(["dpkg-deb", "--root-owner-group", "-Zzstd", "-z6", "--build", str(stage), str(output)], check=True)
@@ -221,12 +283,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llama-dir", type=Path, default=ROOT / "build/llama-runtime")
     parser.add_argument("--qt-site-packages", type=Path)
+    parser.add_argument("--tokenizers-site-packages", type=Path,
+                        help=f"Local site-packages containing tokenizers=={TOKENIZERS_VERSION}")
     parser.add_argument("--output", type=Path, help="Output .deb filename (defaults to dist/sdxl-trainer_VERSION_amd64.deb)")
     parser.add_argument("--version", help="Override the version read from the application source")
     args = parser.parse_args(argv)
     version = args.version if args.version is not None else application_version()
     output = args.output or ROOT / "dist" / f"sdxl-trainer_{version}_amd64.deb"
-    print(build(args.llama_dir.resolve(), args.qt_site_packages or default_qt_path(), output, version))
+    kwargs = {"tokenizers_site_packages": args.tokenizers_site_packages} if args.tokenizers_site_packages else {}
+    print(build(args.llama_dir.resolve(), args.qt_site_packages or default_qt_path(), output, version, **kwargs))
     return 0
 
 

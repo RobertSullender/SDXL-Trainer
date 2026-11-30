@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -20,6 +20,10 @@ from typing import Any, Callable, Iterable
 from PIL import ExifTags, Image, ImageCms, ImageColor, ImageOps
 
 from .tokens import TokenCounter
+from .caption_policy import (
+    LABELS, POLICY_VERSION, CaptionDocument, caption_format, check_caption_body, has_section_headers, parse_caption,
+    prepare_import_caption, validate_caption,
+)
 
 # Conventional SDXL ~one-megapixel aspect buckets. Both dimensions divide by 64.
 BUCKETS: tuple[tuple[int, int], ...] = (
@@ -93,6 +97,26 @@ def _safe_child(root: Path, filename: str) -> Path:
     if path.is_symlink() or path.resolve().parent != root.resolve():
         raise ValueError(f"Dataset file must be a regular local file: {filename}")
     return path
+
+
+def _read_caption_sidecar(source: Path) -> str:
+    """An absent or unusable sidecar never disqualifies its image."""
+    path = source.with_suffix(".txt")
+    try:
+        # Opening without following links and in nonblocking mode also handles
+        # a sidecar replaced with a link or FIFO while the import is running.
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return ""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read().decode("utf-8-sig")
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _verify_training_image(path: Path, width: int, height: int) -> None:
@@ -332,12 +356,23 @@ class DatasetEntry:
     image_sha256: str
     background: str = "#000000"
     caption_incomplete_reason: str = ""
+    caption_reference_id: str = ""
+    crop_review_id: str = ""
+    source_crop_box: list[int] | None = None
+    source_identity: list[int] | None = None
+    caption_locked: bool = False
 
 
 class DatasetProject:
-    def __init__(self, root: Path, entries: list[DatasetEntry], next_image_id: int | None = None):
+    def __init__(self, root: Path, entries: list[DatasetEntry], next_image_id: int | None = None,
+                 caption_policy: str = "both"):
         self.root = root
         self.entries = entries
+        if not isinstance(caption_policy, str) or caption_policy not in LABELS:
+            raise ValueError(f"Unknown caption policy: {caption_policy!r}")
+        self.caption_policy = caption_policy
+        self.caption_counter: TokenCounter | None = None
+        self.legacy_plain_captions = False
         minimum = max((entry.id for entry in entries), default=0) + 1
         if next_image_id is not None and (type(next_image_id) is not int or next_image_id < minimum):
             raise ValueError("Invalid next image number in project.")
@@ -365,7 +400,9 @@ class DatasetProject:
         if data.get("schema_version") != _SCHEMA or data.get("kind") != "sdxl-trainer-draft":
             raise ValueError("This folder is not a supported SDXL-Trainer draft project.")
         entries = [DatasetEntry(**item) for item in data["entries"]]
-        project = cls(root, entries, data.get("next_image_id"))
+        saved_policy = data.get("caption_policy", "standard")
+        project = cls(root, entries, data.get("next_image_id"), "both" if saved_policy == "standard" else saved_policy)
+        project.legacy_plain_captions = saved_policy == "standard" or data.get("legacy_plain_captions") is True
         project._validate_entries()
         return project
 
@@ -373,9 +410,33 @@ class DatasetProject:
         if self.image_dir.is_symlink() or not self.image_dir.is_dir():
             raise ValueError("Project images folder must be a real directory.")
         ids = set()
+        reference_ids = set()
+        review_ids = set()
         for entry in self.entries:
+            if type(entry.caption_locked) is not bool:
+                raise ValueError("Caption lock status must be true or false.")
             if not isinstance(entry.caption_incomplete_reason, str):
                 raise ValueError("Invalid incomplete-caption status in project.")
+            reference_id = entry.caption_reference_id
+            if (not isinstance(reference_id, str) or (reference_id and
+                    (not re.fullmatch(r"[0-9a-f]{32}", reference_id) or reference_id in reference_ids))):
+                raise ValueError("Invalid or duplicate caption reference identity in project.")
+            if reference_id:
+                reference_ids.add(reference_id)
+            review_id = entry.crop_review_id
+            if (not isinstance(review_id, str) or (review_id and
+                    (not re.fullmatch(r"[0-9a-f]{32}", review_id) or review_id in review_ids))):
+                raise ValueError("Invalid or duplicate crop review identity in project.")
+            if review_id:
+                review_ids.add(review_id)
+            if entry.source_identity is not None and (not isinstance(entry.source_identity, list)
+                    or len(entry.source_identity) != 5 or any(type(value) is not int for value in entry.source_identity)):
+                raise ValueError("Invalid source image identity in project.")
+            box = entry.source_crop_box
+            if box is not None and (not isinstance(box, list) or len(box) != 4
+                    or any(type(value) is not int for value in box)
+                    or not (0 <= box[0] < box[2] and 0 <= box[1] < box[3])):
+                raise ValueError("Invalid original crop coordinates in project.")
             if entry.id in ids or entry.id <= 0:
                 raise ValueError("Duplicate or invalid image number in project.")
             ids.add(entry.id)
@@ -388,6 +449,8 @@ class DatasetProject:
     def save(self) -> None:
         _write_json(self.root / "project.json", {"schema_version": _SCHEMA, "kind": "sdxl-trainer-draft",
                                                "next_image_id": self.next_image_id,
+                                               "caption_policy": self.caption_policy,
+                                               **({"legacy_plain_captions": True} if self.legacy_plain_captions else {}),
                                                "entries": [asdict(entry) for entry in self.entries]})
 
     def _import_source_files(self, paths: Iterable[str | Path], recursive: bool) -> list[Path]:
@@ -430,7 +493,8 @@ class DatasetProject:
 
     def import_approved_crops(self, crops: Iterable[ApprovedCrop], fit: str = "crop", background: str = "#000000",
                               *, allow_upscale: bool = True,
-                              on_skip: Callable[[Path], None] | None = None) -> list[DatasetEntry]:
+                              on_skip: Callable[[Path], None] | None = None,
+                              review_ids: dict[Path, str] | None = None) -> list[DatasetEntry]:
         """Import only the supplied decisions, with whole-batch rollback on changed sources."""
         files = {}
         for crop in crops:
@@ -445,13 +509,21 @@ class DatasetProject:
             files[path] = crop
         if not files:
             return []
-        return self._import_prepared_sources(files, fit, background, allow_upscale=allow_upscale, on_skip=on_skip)
+        return self._import_prepared_sources(files, fit, background, allow_upscale=allow_upscale, on_skip=on_skip,
+                                             review_ids=review_ids)
 
     def _import_prepared_sources(self, files: dict[Path, ApprovedCrop | None], fit: str, background: str, *,
-                                 allow_upscale: bool, on_skip: Callable[[Path], None] | None) -> list[DatasetEntry]:
+                                 allow_upscale: bool, on_skip: Callable[[Path], None] | None,
+                                 review_ids: dict[Path, str] | None = None) -> list[DatasetEntry]:
         if fit not in {"crop", "pad"}:
             raise ValueError("Fit must be 'crop' or 'pad'.")
         self._validate_entries()
+        review_ids = {Path(path).resolve(): value for path, value in (review_ids or {}).items()}
+        if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value) for value in review_ids.values()):
+            raise ValueError("Crop review identities must be valid identifiers.")
+        existing_review_ids = {entry.crop_review_id for entry in self.entries if entry.crop_review_id}
+        if len(set(review_ids.values())) != len(review_ids) or existing_review_ids.intersection(review_ids.values()):
+            raise ValueError("This crop review image has already been imported.")
         numbers = [entry.id for entry in self.entries]
         numbers.extend(int(match.group(1)) for p in self.image_dir.iterdir()
                        if (match := _NAME.fullmatch(p.name)))
@@ -463,6 +535,7 @@ class DatasetProject:
         with tempfile.TemporaryDirectory(prefix=".import-", dir=self.root) as temporary:
             stage = Path(temporary)
             for source, approved_crop in files.items():
+                identity = approved_crop.source.identity if approved_crop is not None else _source_identity(source.stat())
                 entry_id = next_id + len(imported)
                 image, caption = f"Img-{entry_id}.png", f"Img-{entry_id}.txt"
                 if (self.image_dir / image).exists() or (self.image_dir / caption).exists():
@@ -474,9 +547,14 @@ class DatasetProject:
                     if on_skip is not None:
                         on_skip(source)
                     continue
-                (stage / caption).write_text("", encoding="utf-8")
+                source_text = prepare_import_caption(_read_caption_sidecar(source), self.caption_counter)
+                (stage / caption).write_text(source_text, encoding="utf-8", newline="\n")
+                _assert_crop_source_current(CropSource(source, 0, 0, identity))
                 imported.append(DatasetEntry(id=entry_id, image=image, caption=caption,
-                                             source=str(source), image_sha256=sha256(stage / image), **metadata))
+                                             source=str(source), image_sha256=sha256(stage / image),
+                                             source_crop_box=list(approved_crop.box) if approved_crop else None,
+                                             source_identity=list(identity), crop_review_id=review_ids.get(source.resolve(), ""),
+                                             **metadata))
             if not imported:
                 return []
             for entry in imported:
@@ -501,6 +579,62 @@ class DatasetProject:
                 raise
         return imported
 
+    def recrop_image(self, entry_id: int, crop: ApprovedCrop, fit: str | None = None,
+                     background: str | None = None, *, allow_upscale: bool = True) -> bool:
+        """Re-crop the original pixels while keeping the current draft caption.
+
+        If saving fails, restore the prior draft PNG and crop metadata.
+        """
+        self._validate_entries()
+        entry = self._entry(entry_id)
+        if entry.caption_locked:
+            raise ValueError(f"Unlock the caption for {entry.image} before re-cropping it.")
+        source = crop.source.path.resolve()
+        if source == self.root or self.root in source.parents:
+            raise ValueError("Re-crop from the original file outside the working project.")
+        _assert_crop_source_current(crop.source)
+        _validate_crop_box(crop.source.size, crop.box)
+        image = self.image_path(entry_id)
+        manifest = self.root / "project.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ValueError("Project metadata must be a regular local file.")
+        if sha256(image) != entry.image_sha256:
+            raise ValueError("Draft image changed outside the application. Restore it before re-cropping.")
+        stage = Path(tempfile.mkdtemp(prefix=".recrop-", dir=self.root))
+        keep_stage = False
+        old_entries = list(self.entries)
+        backed_up = []
+        try:
+            metadata = _prepare_image(source, stage / "new.png", fit or entry.fit,
+                                      entry.background if background is None else background,
+                                      allow_upscale=allow_upscale, approved_crop=crop)
+            _assert_crop_source_current(crop.source)
+            new_hash = sha256(stage / "new.png")
+            changed = new_hash != entry.image_sha256
+            updated = replace(entry, source=str(source), image_sha256=new_hash,
+                              source_crop_box=list(crop.box), source_identity=list(crop.source.identity),
+                              **metadata)
+            for path, name in ((image, "image.before"), (manifest, "project.before")):
+                os.link(path, stage / name, follow_symlinks=False)
+                backed_up.append((path, stage / name))
+            try:
+                os.replace(stage / "new.png", image)
+                self.entries = [updated if candidate.id == entry_id else candidate for candidate in self.entries]
+                self.save()
+            except BaseException as exc:
+                self.entries = old_entries
+                try:
+                    for path, backup in backed_up:
+                        os.replace(backup, path)
+                except BaseException as rollback_exc:
+                    keep_stage = True
+                    raise RuntimeError(f"Re-crop failed and recovery files remain in {stage}: {rollback_exc}") from exc
+                raise
+            return changed
+        finally:
+            if not keep_stage:
+                shutil.rmtree(stage, ignore_errors=True)
+
     def _entry(self, entry_id: int) -> DatasetEntry:
         for entry in self.entries:
             if entry.id == entry_id:
@@ -511,17 +645,96 @@ class DatasetProject:
         return _safe_child(self.image_dir, self._entry(entry_id).image)
 
     def caption_text(self, entry_id: int) -> str:
-        return _safe_child(self.image_dir, self._entry(entry_id).caption).read_text(encoding="utf-8")
+        text = _safe_child(self.image_dir, self._entry(entry_id).caption).read_text(encoding="utf-8")
+        if self.legacy_plain_captions and not has_section_headers(text):
+            return CaptionDocument(description=text).serialize("both")
+        return text
+
+    def caption_document(self, entry_id: int) -> CaptionDocument:
+        return parse_caption(self.caption_text(entry_id), self.caption_policy)
+
+    def caption_body(self, entry_id: int, target: str | None = None) -> str:
+        return self.caption_document(entry_id).body(self._caption_targets(target)[0])
+
+    def _caption_targets(self, target: str | None = None) -> tuple[str, ...]:
+        if target is None or target == "both":
+            return ("description", "tags")
+        if target not in {"description", "tags"}:
+            raise ValueError(f"Unknown caption target: {target!r}.")
+        return (target,)
+
+    def _validated_caption_text(self, text: str, counter: TokenCounter | None = None) -> str:
+        document = parse_caption(text, self.caption_policy)
+        counter = self.caption_counter if counter is None else counter
+        if counter is not None:
+            validate_caption(document, self.caption_policy, counter, require_complete=False)
+        return document.serialize(self.caption_policy)
+
+    def _trim_body(self, text: str) -> str:
+        # Validate the original before shortening: a forbidden marker beyond
+        # the fitting prefix must not disappear into an apparently valid edit.
+        check_caption_body(text)
+        if self.caption_counter is None:
+            return text
+        return self.caption_counter.truncate(text) if text.strip() else text
+
+    def save_caption_body(self, entry_id: int, target: str, text: str) -> None:
+        targets = self._caption_targets(target)
+        if len(targets) != 1:
+            raise ValueError("Choose one caption field for manual editing.")
+        document = self.caption_document(entry_id).with_body(targets[0], text)
+        self.save_caption(entry_id, document.serialize(self.caption_policy))
+
+    def change_caption_policy(self, policy: str) -> None:
+        """Retain older structured project preferences without rewriting captions."""
+        if policy not in LABELS:
+            raise ValueError(f"Unknown caption policy: {policy!r}")
+        if policy != self.caption_policy:
+            previous = self.caption_policy
+            self.caption_policy = policy
+            try:
+                self.save()
+            except BaseException:
+                self.caption_policy = previous
+                raise
+
+    def set_caption_locked(self, entry_id: int, locked: bool) -> None:
+        """Persist one caption lock without changing its text or review status."""
+        if type(locked) is not bool:
+            raise ValueError("Caption lock status must be true or false.")
+        entry = self._entry(entry_id)
+        previous = entry.caption_locked
+        if previous == locked:
+            return
+        if locked:
+            document = self.caption_document(entry_id)
+            if not (document.description.strip() and document.tags.strip()):
+                raise ValueError("Fill both Description and Tags before locking editing.")
+        entry.caption_locked = locked
+        try:
+            self.save()
+        except BaseException:
+            entry.caption_locked = previous
+            raise
 
     def save_caption(self, entry_id: int, text: str) -> None:
         if not isinstance(text, str) or "\0" in text:
             raise ValueError("Caption must be UTF-8 text without NUL characters.")
         entry = self._entry(entry_id)
         path = _safe_child(self.image_dir, entry.caption)
-        changed = path.read_text(encoding="utf-8") != text
+        text = self._validated_caption_text(text)
+        previous = self.caption_text(entry_id)
+        changed = previous != text
         if changed:
+            if entry.caption_locked:
+                raise ValueError(f"Unlock the caption for {entry.image} before editing it.")
+            before = parse_caption(previous, self.caption_policy)
+            after = parse_caption(text, self.caption_policy)
+            sections = ("description", "tags")
+            reviewed = {section for section in sections if before.body(section) != after.body(section)}
+            reason = self._caption_incomplete_after_review(entry, reviewed)
             _atomic_text(path, text)
-            self._set_caption_incomplete(entry, "")
+            self._set_caption_incomplete(entry, reason)
 
     def _caption_entries(self, image_ids: Iterable[int] | None) -> list[DatasetEntry]:
         if image_ids is None:
@@ -534,14 +747,18 @@ class DatasetProject:
             selected.add(image_id)
         return [entry for entry in self.entries if entry.id in selected]
 
-    def count_empty_captions(self, *, image_ids: Iterable[int] | None = None) -> int:
+    def count_empty_captions(self, *, image_ids: Iterable[int] | None = None,
+                             target: str | None = None) -> int:
+        targets = self._caption_targets(target)
         return sum(
-            not _safe_child(self.image_dir, entry.caption).read_text(encoding="utf-8").strip()
+            any(not self.caption_document(entry.id).body(section).strip() for section in targets)
             for entry in self._caption_entries(image_ids)
+            if not entry.caption_locked
         )
 
     def apply_bulk_caption(self, text: str, *, prepend: bool = False, only_empty: bool = False,
-                           append: bool = False, image_ids: Iterable[int] | None = None) -> int:
+                           append: bool = False, image_ids: Iterable[int] | None = None,
+                           target: str | None = None) -> int:
         """Apply manual text to all or selected draft captions."""
         if not isinstance(text, str) or "\0" in text:
             raise ValueError("Caption must be UTF-8 text without NUL characters.")
@@ -555,49 +772,63 @@ class DatasetProject:
         if not text:
             raise ValueError("Enter caption text to apply to the draft.")
 
-        def edit(entry, current):
+        targets = self._caption_targets(target)
+
+        def edit_body(current):
             stripped = current.strip()
             if only_empty and stripped:
-                return current, entry.caption_incomplete_reason
+                return current, False
             if prepend and stripped:
                 existing = current.lstrip()
                 if stripped == text or existing.startswith(text + ","):
-                    return current, entry.caption_incomplete_reason
-                return f"{text}, {existing}", entry.caption_incomplete_reason
+                    return current, False
+                return f"{text}, {existing}", False
             if append and stripped:
                 existing = re.sub(r"[,\s]+$", "", current)
                 prefix = existing[:-len(text)].rstrip()
                 if existing.endswith(text) and (not prefix or prefix.endswith(",")):
-                    return current, entry.caption_incomplete_reason
+                    return current, False
                 updated = f"{existing}, {text}" if existing else text
-                return updated, entry.caption_incomplete_reason
-            return text, ""
+                return updated, False
+            return text, not (prepend or append)
+
+        def edit(entry, current):
+            document = parse_caption(current, self.caption_policy)
+            reviewed = set()
+            for section in targets:
+                body = document.body(section)
+                updated, replaces_body = edit_body(body)
+                if updated != body:
+                    updated = self._trim_body(updated)
+                    document = document.with_body(section, updated)
+                if replaces_body:
+                    reviewed.add(section)
+            return document.serialize(self.caption_policy), self._caption_incomplete_after_review(entry, reviewed)
 
         return self._edit_captions(edit, image_ids)
 
-    def clear_captions(self, image_ids: Iterable[int]) -> int:
-        """Empty the selected draft caption files and clear their incomplete flags."""
-        return self._edit_captions(lambda entry, current: ("", ""), image_ids)
-
-    def truncate_captions(self, counter: TokenCounter, *, image_ids: Iterable[int] | None = None) -> int:
-        """Trim oversized draft captions to one CLIP window."""
+    def clear_captions(self, image_ids: Iterable[int], *, target: str | None = None) -> int:
+        """Empty selected bodies, acknowledging only their own incomplete flags."""
+        targets = self._caption_targets(target)
         def edit(entry, current):
-            updated = counter.truncate(current) if current.strip() else current
-            return updated, entry.caption_incomplete_reason
-
+            document = parse_caption(current, self.caption_policy)
+            for section in targets:
+                document = document.with_body(section, "")
+            return document.serialize(self.caption_policy), self._caption_incomplete_after_review(entry, targets)
         return self._edit_captions(edit, image_ids)
 
     def _edit_captions(self, edit: Callable[[DatasetEntry, str], tuple[str, str]],
                        image_ids: Iterable[int] | None) -> int:
-        entries = self._caption_entries(image_ids)
+        entries = [entry for entry in self._caption_entries(image_ids) if not entry.caption_locked]
         if not entries:
             return 0
         self._validate_entries()
         updates = []
         for entry in entries:
             path = _safe_child(self.image_dir, entry.caption)
-            current = path.read_text(encoding="utf-8")
+            current = self.caption_text(entry.id)
             updated, reason = edit(entry, current)
+            updated = self._validated_caption_text(updated)
             if updated != current or reason != entry.caption_incomplete_reason:
                 updates.append((entry, path, updated if updated != current else None, reason))
         if not updates:
@@ -647,19 +878,83 @@ class DatasetProject:
             entry.caption_incomplete_reason = old
             raise
 
-    def save_generated_caption(self, entry_id: int, text: str, incomplete_reason: str = "") -> None:
+    def _caption_incomplete_after_review(self, entry: DatasetEntry, reviewed: Iterable[str],
+                                         additional: str = "") -> str:
+        """Keep warnings for untouched bodies until those bodies are reviewed.
+
+        Explicit replacement/clearing or a manual body edit acknowledges that
+        body's section-prefixed warning. Unassigned warnings require reviewing
+        every required body together. Adding text and trimming do not acknowledge
+        existing warnings. This also covers older, unassigned status strings.
+        """
+        if not isinstance(additional, str) or "\0" in additional:
+            raise ValueError("Caption status must be text without NUL characters.")
+        reviewed = set(reviewed)
+        available = {"description", "tags"}
+        reviewed_all = available <= reviewed
+        reasons = []
+        for fragment in entry.caption_incomplete_reason.split("; "):
+            section, separator, _ = fragment.partition(":")
+            section = section.strip().casefold()
+            if separator and section in available:
+                keep = section not in reviewed
+            else:
+                keep = not reviewed_all
+            if fragment and keep:
+                reasons.append(fragment)
+        reasons.extend(fragment for fragment in additional.split("; ") if fragment)
+        return "; ".join(dict.fromkeys(reasons))
+
+    def save_generated_bodies(self, entry_id: int, bodies: dict[str, str], incomplete_reason: str = "") -> None:
+        """Commit all requested bodies together after validation and strict trimming."""
+        entry = self._entry(entry_id)
+        if entry.caption_locked:
+            raise ValueError(f"Unlock the caption for {entry.image} before generating or refining it.")
+        document = self.caption_document(entry_id)
+        for section, text in bodies.items():
+            if section not in self._caption_targets(section) or not isinstance(text, str):
+                raise ValueError("Generated caption bodies must be text for a valid field.")
+            document = document.with_body(section, self._trim_body(text))
+        reason = self._caption_incomplete_after_review(entry, bodies, incomplete_reason)
+        self._commit_generated_caption(entry, document.serialize(self.caption_policy), reason)
+
+    def save_generated_caption(self, entry_id: int, text: str, incomplete_reason: str = "", *,
+                               target: str | None = None) -> None:
         """Save generated text without ever silently losing its partial status."""
         if not isinstance(text, str) or "\0" in text or not isinstance(incomplete_reason, str):
             raise ValueError("Caption and status must be text without NUL characters.")
         entry = self._entry(entry_id)
+        if entry.caption_locked:
+            raise ValueError(f"Unlock the caption for {entry.image} before generating or refining it.")
+        if target is not None:
+            targets = self._caption_targets(target)
+            document = self.caption_document(entry_id)
+            for section in targets:
+                document = document.with_body(section, self._trim_body(text))
+            text = document.serialize(self.caption_policy)
+        elif self.caption_counter is not None:
+            document = parse_caption(text, self.caption_policy)
+            sections = ("description", "tags")
+            for section in sections:
+                document = document.with_body(section, self._trim_body(document.body(section)))
+            text = document.serialize(self.caption_policy)
+        reviewed = self._caption_targets(target) if target is not None else (
+            ("description", "tags"))
+        reason = self._caption_incomplete_after_review(entry, reviewed, incomplete_reason)
+        self._commit_generated_caption(entry, text, reason)
+
+    def _commit_generated_caption(self, entry: DatasetEntry, text: str, incomplete_reason: str) -> None:
+        text = self._validated_caption_text(text)
         path = _safe_child(self.image_dir, entry.caption)
         # Publish the warning first. If writing the caption is interrupted,
         # an extra warning is safe; an unmarked incomplete caption is not.
-        if incomplete_reason:
-            self._set_caption_incomplete(entry, incomplete_reason)
+        pending_reason = "; ".join(dict.fromkeys(
+            fragment for reason in (entry.caption_incomplete_reason, incomplete_reason)
+            for fragment in reason.split("; ") if fragment))
+        if pending_reason:
+            self._set_caption_incomplete(entry, pending_reason)
         _atomic_text(path, text)
-        if not incomplete_reason:
-            self._set_caption_incomplete(entry, "")
+        self._set_caption_incomplete(entry, incomplete_reason)
 
     def incomplete_captions(self) -> list[DatasetEntry]:
         return [entry for entry in self.entries if entry.caption_incomplete_reason]
@@ -791,6 +1086,15 @@ class DatasetProject:
         if incomplete:
             names = "\n".join(f"{entry.image}: {entry.caption_incomplete_reason}" for entry in incomplete)
             raise ValueError("Review and edit or re-caption these incomplete captions before finalizing:\n\n" + names)
+        errors = []
+        for entry in self.entries:
+            try:
+                document = parse_caption(self.caption_text(entry.id), self.caption_policy)
+                validate_caption(document, self.caption_policy, token_counter)
+            except ValueError as exc:
+                errors.append(f"{entry.caption}: {exc}")
+        if errors:
+            raise ValueError("Review these captions before finalizing:\n\n" + "\n".join(errors))
 
     def _write_snapshot(self, stage: Path, entries: Iterable[DatasetEntry], token_counter: TokenCounter) -> None:
         rows = []
@@ -798,10 +1102,12 @@ class DatasetProject:
             image = _safe_child(self.image_dir, entry.image)
             if sha256(image) != entry.image_sha256:
                 raise ValueError(f"{entry.image} changed after import. Reimport and recaption it.")
-            caption = _safe_child(self.image_dir, entry.caption).read_text(encoding="utf-8")
+            caption = self.caption_text(entry.id)
             if not caption.strip():
                 raise ValueError(f"{entry.caption} is empty. Review every caption before finalizing.")
             counts = token_counter.count(caption)
+            document = parse_caption(caption, self.caption_policy)
+            sections = validate_caption(document, self.caption_policy, token_counter)
             copy = stage / entry.image
             shutil.copyfile(image, copy)
             image_hash = sha256(copy)
@@ -812,20 +1118,30 @@ class DatasetProject:
             row = asdict(entry)
             row.pop("source")  # A portable export must not disclose private source paths.
             row.pop("caption_incomplete_reason")
+            row.pop("caption_reference_id")
+            row.pop("crop_review_id")
+            row.pop("source_crop_box")
+            row.pop("source_identity")
+            row.pop("caption_locked")
             row.update(image_sha256=image_hash, caption_sha256=sha256(stage / entry.caption),
-                       tokens=counts.to_dict())
+                       tokens=counts.to_dict(), caption_sections={section: {
+                           "tokens": section_counts.to_dict(),
+                           "sha256": hashlib.sha256(document.body(section).encode("utf-8")).hexdigest(),
+                       } for section, section_counts in sections.items()})
             rows.append(row)
         manifest = {"schema_version": _SCHEMA, "kind": "sdxl-trainer-dataset", "finalized": True,
                     "created_at": datetime.now(timezone.utc).isoformat(),
+                    "caption_format": caption_format(self.caption_policy),
+                    "caption_policy_version": POLICY_VERSION,
+                    "finalized_caption_policy": "both",
                     "tokenizers": token_counter.metadata, "entries": rows}
         _write_json(stage / "manifest.json", manifest)
 
     def finalize(self, destination: str | Path, token_counter: TokenCounter,
                  allow_long_captions: bool = True) -> Path:
-        """Copy reviewed pixels and complete captions into a hashed snapshot.
+        """Copy reviewed pixels and strict captions into a hashed snapshot.
 
-        SDXL training encodes long captions in multiple native CLIP windows. The
-        retained argument is accepted for compatibility with earlier callers.
+        The historical allow_long_captions argument never permits overflow.
         """
         self._validate_finalization(token_counter)
         destination = Path(destination).expanduser().resolve()
@@ -868,6 +1184,10 @@ def _verify_snapshot(root: Path) -> tuple[dict[str, Any], str]:
             or manifest.get("kind") != "sdxl-trainer-dataset" or manifest.get("finalized") is not True
             or not isinstance(manifest.get("entries"), list) or not manifest["entries"]):
         raise ValueError("Select a finalized SDXL-Trainer dataset containing manifest.json.")
+    policy = manifest.get("finalized_caption_policy")
+    if (manifest.get("caption_policy_version") != POLICY_VERSION or not isinstance(policy, str) or (policy != "standard" and policy not in LABELS)
+            or manifest.get("caption_format") != caption_format(policy)):
+        raise ValueError("Dataset uses an unsupported caption policy. Review and re-finalize it with a strict caption mode.")
     seen: set[int] = set()
     for entry in manifest["entries"]:
         number = entry["id"]
@@ -895,6 +1215,22 @@ def _verify_snapshot(root: Path) -> tuple[dict[str, Any], str]:
             type(tokens.get(k)) is not int or tokens[k] < 2 for k in ("clip_l", "clip_g")
         ):
             raise ValueError("Dataset has an empty caption or invalid token counts.")
+        document = parse_caption(caption, policy)
+        sections = entry.get("caption_sections")
+        expected = ("standard",) if caption_format(policy) == "standard" else ("description", "tags")
+        if not isinstance(sections, dict) or set(sections) != set(expected):
+            raise ValueError(f"{entry['caption']}: missing or invalid section metadata.")
+        for section in expected:
+            body = document.body(section)
+            metadata = sections[section]
+            section_tokens = metadata.get("tokens") if isinstance(metadata, dict) else None
+            if (not isinstance(section_tokens, dict) or any(
+                    type(section_tokens.get(key)) is not int or not 2 <= section_tokens[key] <= 77
+                    for key in ("clip_l", "clip_g"))
+                    or metadata.get("sha256") != hashlib.sha256(body.encode("utf-8")).hexdigest()):
+                raise ValueError(f"{entry['caption']}: invalid {section} token counts or body integrity.")
+            if not body.strip():
+                raise ValueError(f"{entry['caption']}: {section} is required in a finalized caption.")
     return manifest, hashlib.sha256(encoded).hexdigest()
 
 
@@ -917,6 +1253,7 @@ def load_training_dataset(root: str | Path) -> tuple[dict[str, Any], str]:
         raise ValueError(f"No finalized aspect buckets in {root.name}. Select a sealed dataset or export revision.")
 
     tokenizers = None
+    caption_metadata = None
     entries = []
     seen = set()
     identities = []
@@ -931,6 +1268,11 @@ def load_training_dataset(root: str | Path) -> tuple[dict[str, Any], str]:
         if not isinstance(recorded, dict) or (tokenizers is not None and tokenizers != recorded):
             raise ValueError(f"Tokenizer metadata differs or is missing in aspect bucket {path.name}.")
         tokenizers = recorded
+        current_caption_metadata = {key: manifest.get(key) for key in (
+            "caption_format", "caption_policy_version", "finalized_caption_policy")}
+        if caption_metadata is not None and caption_metadata != current_caption_metadata:
+            raise ValueError(f"Caption metadata differs across aspect bucket {path.name}.")
+        caption_metadata = current_caption_metadata
         identities.append((path.name, fingerprint))
         for entry in manifest["entries"]:
             if (entry["width"], entry["height"]) != (width, height):
@@ -944,4 +1286,4 @@ def load_training_dataset(root: str | Path) -> tuple[dict[str, Any], str]:
     digest = hashlib.sha256(b"sdxl-trainer-bucket-revision-v1\0")
     digest.update(json.dumps(identities, separators=(",", ":")).encode("ascii"))
     return {"schema_version": _SCHEMA, "kind": "sdxl-trainer-dataset", "finalized": True,
-            "tokenizers": tokenizers, "entries": entries}, digest.hexdigest()
+            **caption_metadata, "tokenizers": tokenizers, "entries": entries}, digest.hexdigest()

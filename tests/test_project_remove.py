@@ -3,6 +3,7 @@ from dataclasses import replace
 import os
 from pathlib import Path
 
+from caption_samples import paired
 from PIL import Image
 import pytest
 
@@ -27,7 +28,7 @@ def make_project(tmp_path, count=3):
         sources.append(source)
     project.import_images(sources)
     for entry in project.entries:
-        project.save_caption(entry.id, f"Image number {entry.id}.")
+        project.save_caption(entry.id, paired(f"Image number {entry.id}."))
     return project, sources
 
 
@@ -38,11 +39,11 @@ def test_remove_multiple_keeps_source_snapshot_and_nonremoved_caption(tmp_path):
     snapshot_hashes = {path.name: sha256(path) for path in snapshot.iterdir()}
     original_entry = project.entries[1]
     original_image = project.image_path(2).stat()
-    project.save_generated_caption(2, "Image number 2.", "Check the rest of this caption.")
+    project.save_generated_caption(2, paired("Image number 2."), "Check the rest of this caption.")
     assert remove_images(project, [3, 1, 3]) == 2
     assert project.entries == [replace(original_entry, id=1, image="Img-1.png", caption="Img-1.txt")]
     assert project.entries[0].caption_incomplete_reason == "Check the rest of this caption."
-    assert project.caption_text(1) == "Image number 2."
+    assert project.caption_body(1) == "Image number 2."
     assert project.image_path(1).stat().st_ino == original_image.st_ino
     assert {path.name for path in project.image_dir.iterdir()} == {"Img-1.png", "Img-1.txt"}
     assert [sha256(path) for path in sources] == source_hashes
@@ -65,7 +66,7 @@ def test_remove_reassigns_ids_and_keeps_pair_order(tmp_path, selected, kept):
     for new_id, old_id in enumerate(kept, 1):
         entry = reopened.entries[new_id - 1]
         assert entry.id == new_id
-        assert reopened.caption_text(new_id) == f"Image number {old_id}."
+        assert reopened.caption_body(new_id) == f"Image number {old_id}."
         assert sha256(reopened.image_path(new_id)) == old_entries[old_id - 1].image_sha256
     assert len(list(reopened.image_dir.iterdir())) == 2 * len(kept)
     assert reopened.import_images([sources[0]])[0].id == len(kept) + 1
@@ -87,8 +88,8 @@ def test_remove_compacts_earlier_gaps_in_old_drafts(tmp_path):
     reopened = DatasetProject.open(project.root)
     assert reopened.next_image_id == 3
     assert [entry.id for entry in reopened.entries] == [1, 2]
-    assert reopened.caption_text(1) == "Image number 1."
-    assert reopened.caption_text(2) == "Image number 3."
+    assert reopened.caption_body(1) == "Image number 1."
+    assert reopened.caption_body(2) == "Image number 3."
 
 
 @pytest.mark.parametrize("symlink", [False, True])

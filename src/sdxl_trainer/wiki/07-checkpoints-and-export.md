@@ -12,9 +12,11 @@ Resume a stopped LoRA run to finish training and produce its two standalone adap
 
 A sudden power loss or process kill can lose work since the last completed checkpoint. A partially written checkpoint is not a valid resume source.
 
-Resumable checkpoint component weights are written as standard Safetensors in bounded chunks. This reduces temporary RAM compared with materializing a complete component at once; existing checkpoint filenames and loading remain compatible. Optimizer state still requires substantial disk space and I/O.
+Resumable checkpoint component weights are written as standard Safetensors in bounded chunks. This reduces temporary RAM compared with materializing a complete component at once; component filenames remain standard; strict caption-policy identity is validated separately when resuming. Optimizer state still requires substantial disk space and I/O.
 
 ## Resuming
+
+For a run using Description Only, Tags Only, Alternate or Both, resuming restores that run's training caption mode and requires the same finalized dataset. Alternate continues from the saved image visit. Version 0.1.53 checkpoints using these modes can resume when every image has a complete Description and Tags pair. For a run using the retired Standard or chunked/native format, fill in both sections, finalize the dataset and start a new run.
 
 In **Training → Files → Saved runs**, choose a run from the open project. The dropdown lists folders directly under the project's `runs/` directory that contain at least one completed checkpoint. Each entry shows its training method and latest completed checkpoint step, such as **Run-10 · Full Fine-Tune · Step 2,500**. If the saved metadata has no recognized method, the method is shown as unknown. The list refreshes when you open **Training** and after a run ends. To open a run outside the project or a specific `checkpoints/step-N` folder, use **Resume checkpoint → Browse…**, or enter its path and press Enter.
 

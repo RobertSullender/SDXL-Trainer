@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import tempfile
 
-REQUIRED_MODULES = ("torch", "diffusers", "transformers", "peft", "accelerate", "safetensors", "numpy", "PIL")
+REQUIRED_MODULES = ("torch", "diffusers", "transformers", "tokenizers", "peft", "accelerate", "safetensors", "numpy", "PIL")
 
 
 def check_links(root: Path) -> None:

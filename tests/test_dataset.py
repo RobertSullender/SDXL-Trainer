@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+from caption_samples import paired
 from PIL import Image, PngImagePlugin, UnidentifiedImageError
 import pytest
 
@@ -49,7 +50,7 @@ def test_import_non_destructive_metadata_free_rgb_and_numbered(tmp_path):
     first = project.import_images([source])[0]
     second = project.import_images([source])[0]
     assert (first.image, second.image) == ("Img-1.png", "Img-2.png")
-    assert project.caption_text(1) == ""
+    assert project.caption_body(1) == ""
     assert sha256(source) == before
     with Image.open(project.image_path(1)) as image:
         assert image.info == {}
@@ -57,6 +58,72 @@ def test_import_non_destructive_metadata_free_rgb_and_numbered(tmp_path):
         assert image.size == (first.width, first.height)
     reopened = DatasetProject.open(project.root)
     assert reopened.entries == project.entries
+
+
+@pytest.mark.parametrize("reviewed", [False, True], ids=["automatic", "approved-crop"])
+def test_import_pairs_source_captions_with_renumbered_images(tmp_path, reviewed, counter):
+    folder = tmp_path / "originals"
+    nested = folder / "nested"
+    nested.mkdir(parents=True)
+    first = source_image(folder, "renamed.original.jpg", size=(1600, 1000))
+    second = source_image(nested, "another.png", size=(1600, 1000))
+    empty = source_image(nested, "uncaptioned.png", size=(1600, 1000))
+    text = paired("Zürich subject, red outfit.", "Café").replace("\n", "\r\n")
+    sidecar = first.with_suffix(".txt")
+    sidecar.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    second.with_suffix(".txt").write_text(paired("Second image caption."), encoding="utf-8")
+    before = {path: path.read_bytes() for path in (first, second, empty, sidecar, second.with_suffix(".txt"))}
+    project = DatasetProject.create(tmp_path / "draft")
+    project.caption_counter = counter
+    project.import_images([source_image(tmp_path, "existing.png")])
+
+    if reviewed:
+        sources = project.scan_crop_sources([folder], recursive=True)
+        crops = [ApprovedCrop(source, (0, 0, 1500, 900)) for source in sources]
+        imported = project.import_approved_crops(crops)
+    else:
+        imported = project.import_images([folder], recursive=True)
+
+    assert [(entry.id, entry.image, entry.caption) for entry in imported] == [
+        (2, "Img-2.png", "Img-2.txt"), (3, "Img-3.png", "Img-3.txt"), (4, "Img-4.png", "Img-4.txt"),
+    ]
+    by_source = {Path(entry.source): entry for entry in imported}
+    assert (project.image_dir / by_source[first].caption).read_bytes() == text.replace("\r\n", "\n").encode("utf-8")
+    assert project.caption_body(by_source[second].id) == "Second image caption."
+    assert project.caption_body(by_source[empty].id) == ""
+    assert {path: path.read_bytes() for path in before} == before
+    assert DatasetProject.open(project.root).entries == project.entries
+
+
+@pytest.mark.parametrize("caption", [b"invalid \xff", b"has\0nul"])
+def test_bad_caption_sidecar_still_imports_its_image(tmp_path, caption, counter):
+    first = source_image(tmp_path, "first.png")
+    second = source_image(tmp_path, "second.png")
+    first.with_suffix(".txt").write_text(paired("Valid caption."), encoding="utf-8")
+    second.with_suffix(".txt").write_bytes(caption)
+    project = DatasetProject.create(tmp_path / "draft")
+    project.caption_counter = counter
+    project.import_images([source_image(tmp_path, "existing.png")])
+    imported = project.import_images([first, second])
+    assert [entry.id for entry in imported] == [2, 3]
+    assert project.caption_text(2) == paired("Valid caption.")
+    assert project.caption_text(3) == paired("")
+    assert second.with_suffix(".txt").read_bytes() == caption
+    assert DatasetProject.open(project.root).entries == project.entries
+
+
+def test_skipped_upscale_caption_does_not_take_an_image_number(tmp_path, counter):
+    small = source_image(tmp_path, "small.png", size=(16, 16))
+    full = source_image(tmp_path, "full.png", size=(1024, 1024))
+    small.with_suffix(".txt").write_bytes(b"\xff")
+    full.with_suffix(".txt").write_text(paired("Full size caption."), encoding="utf-8")
+    project = DatasetProject.create(tmp_path / "draft")
+    project.caption_counter = counter
+
+    entry, = project.import_images([small, full], allow_upscale=False)
+
+    assert entry.id == 1
+    assert project.caption_body(entry.id) == "Full size caption."
 
 
 def test_alpha_composites_before_preprocessing(tmp_path):
@@ -118,7 +185,7 @@ def test_approved_crop_matches_preview_and_finalizes(tmp_path, counter, fit, buc
     assert preview.size == (bucket if bucket is not None else (1472, 704))
     assert entry.original_size == [1920, 960]
     assert entry.crop_top_left == ([16, 0] if fit == "crop" else [0, 0])
-    assert project.caption_text(1) == ""
+    assert project.caption_body(1) == ""
     with Image.open(project.image_path(1)) as prepared:
         assert prepared.info == {}
         assert prepared.tobytes() == preview.tobytes()
@@ -126,7 +193,7 @@ def test_approved_crop_matches_preview_and_finalizes(tmp_path, counter, fit, buc
     assert preview.getpixel((0, 0)) == ((0, 0, 255) if fit == "crop" else (51, 68, 85))
     assert path.read_bytes() == original_png
 
-    project.save_caption(1, "Blue field.")
+    project.save_caption(1, paired("Blue field."))
     finalized, = project.finalize_buckets_in_project(counter)
     manifest = verify_finalized(finalized)
     assert manifest["entries"][0]["original_size"] == [1920, 960]
@@ -258,14 +325,14 @@ def test_finalize_copies_caption_and_protects_source_and_snapshot(tmp_path, coun
     source = source_image(tmp_path)
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source])
-    project.save_caption(1, "A red image.")
+    project.save_caption(1, paired("A red image."))
     output = project.finalize(tmp_path / "finalized", counter)
     manifest = verify_finalized(output)
     assert set(p.name for p in output.iterdir()) == {"manifest.json", "Img-1.png", "Img-1.txt"}
     assert "source" not in manifest["entries"][0]
-    assert manifest["entries"][0]["tokens"]["clip_l"] == 5
-    project.save_caption(1, "A changed draft.")
-    assert (output / "Img-1.txt").read_text() == "A red image."
+    assert manifest["entries"][0]["caption_sections"]["description"]["tokens"]["clip_l"] == 5
+    project.save_caption(1, paired("A changed draft."))
+    assert (output / "Img-1.txt").read_text() == paired("A red image.")
     with pytest.raises(ValueError, match="never overwritten"):
         project.finalize(output, counter)
 
@@ -273,15 +340,15 @@ def test_finalize_copies_caption_and_protects_source_and_snapshot(tmp_path, coun
 def test_partial_caption_survives_restart_and_blocks_finalize_until_edited(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_generated_caption(1, "Partial caption", "Context full")
+    project.save_generated_caption(1, paired("Partial caption"), "Context full")
     project = DatasetProject.open(project.root)
     assert project.incomplete_captions()[0].caption_incomplete_reason == "Context full"
     # The UI frequently saves unchanged editor contents, which must not count as review.
-    project.save_caption(1, "Partial caption")
+    project.save_caption(1, paired("Partial caption"))
     with pytest.raises(ValueError, match="Img-1.png: Context full"):
         project.finalize(tmp_path / "blocked", counter)
     assert not (tmp_path / "blocked").exists()
-    project.save_caption(1, "Partial caption, reviewed and finished.")
+    project.save_caption(1, paired("Partial caption, reviewed and finished."))
     assert not DatasetProject.open(project.root).incomplete_captions()
     assert verify_finalized(project.finalize(tmp_path / "ready", counter))["entries"]
 
@@ -297,10 +364,10 @@ def test_partial_caption_status_is_safe_on_write_failure_and_complete_recaption(
         return original(path, text)
     monkeypatch.setattr(dataset, "_atomic_text", fail_caption)
     with pytest.raises(OSError, match="simulated interrupted write"):
-        project.save_generated_caption(1, "Partial", "Generation interrupted")
+        project.save_generated_caption(1, paired("Partial"), "Generation interrupted")
     assert DatasetProject.open(project.root).incomplete_captions()[0].image == "Img-1.png"
     monkeypatch.setattr(dataset, "_atomic_text", original)
-    project.save_generated_caption(1, "Complete caption")
+    project.save_generated_caption(1, paired("Complete caption"))
     assert not DatasetProject.open(project.root).incomplete_captions()
 
 
@@ -308,41 +375,41 @@ def test_bulk_caption_prepend_and_replace_only_edit_draft(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     source = source_image(tmp_path)
     project.import_images([source])
-    project.save_caption(1, "A studio portrait.")
+    project.save_caption(1, paired("A studio portrait."))
     exported = project.finalize_in_project(counter)
     project.import_images([source])
     project.import_images([source])
-    project.save_generated_caption(2, "A red mat", "Context full")
+    project.save_generated_caption(2, paired("A red mat"), "Context full")
 
     assert project.apply_bulk_caption("  yoga,  ", prepend=True) == 3
-    assert [project.caption_text(i) for i in (1, 2, 3)] == ["yoga, A studio portrait.", "yoga, A red mat", "yoga"]
+    assert [project.caption_body(i) for i in (1, 2, 3)] == ["yoga, A studio portrait.", "yoga, A red mat", "yoga"]
     assert project.apply_bulk_caption("yoga", prepend=True) == 0
     assert [entry.id for entry in DatasetProject.open(project.root).incomplete_captions()] == [2]
-    project.save_generated_caption(3, "yoga", "Context full")
+    project.save_generated_caption(3, paired("yoga"), "Context full")
 
     assert project.apply_bulk_caption("yoga") == 3
     reopened = DatasetProject.open(project.root)
-    assert [reopened.caption_text(i) for i in (1, 2, 3)] == ["yoga", "yoga", "yoga"]
+    assert [reopened.caption_body(i) for i in (1, 2, 3)] == ["yoga", "yoga", "yoga"]
     assert not reopened.incomplete_captions()
-    assert (exported / "Img-1.txt").read_text() == "A studio portrait."
+    assert (exported / "Img-1.txt").read_text() == paired("A studio portrait.")
 
 
 def test_bulk_caption_only_fills_empty_and_whitespace_captions(tmp_path):
     project = DatasetProject.create(tmp_path / "draft")
     for index in range(4):
         project.import_images([source_image(tmp_path, f"source-{index}.png")])
-    project.save_caption(1, "A studio portrait.\n")
-    project.save_generated_caption(2, "Partial description.", "Context full")
-    project.save_generated_caption(3, "  \n\t", "Context full")
+    project.save_caption(1, paired("A studio portrait.\n"))
+    project.save_generated_caption(2, paired("Partial description."), "Context full")
+    project.save_generated_caption(3, paired("  \n\t"), "Context full")
 
     assert project.count_empty_captions() == 2
     assert project.count_empty_captions(image_ids=[1, 3, 3]) == 1
     assert project.apply_bulk_caption("  yoga  ", only_empty=True, image_ids=[1, 3]) == 1
-    assert project.caption_text(4) == ""
+    assert project.caption_body(4) == ""
     assert project.apply_bulk_caption("  yoga  ", only_empty=True) == 1
     reopened = DatasetProject.open(project.root)
-    assert [reopened.caption_text(i) for i in (1, 2, 3, 4)] == [
-        "A studio portrait.\n", "Partial description.", "yoga", "yoga",
+    assert [reopened.caption_body(i) for i in (1, 2, 3, 4)] == [
+        "A studio portrait.", "Partial description.", "yoga", "yoga",
     ]
     assert [entry.id for entry in reopened.incomplete_captions()] == [2]
     assert reopened.count_empty_captions() == 0
@@ -353,75 +420,24 @@ def test_bulk_caption_append_only_updates_selected_and_preserves_partial_status(
     project = DatasetProject.create(tmp_path / "draft")
     source = source_image(tmp_path)
     project.import_images([source])
-    project.save_caption(1, "A studio portrait,")
+    project.save_caption(1, paired("A studio portrait,"))
     exported = project.finalize_in_project(counter)
     for _ in range(3):
         project.import_images([source])
-    project.save_generated_caption(3, "A blue mat,  \n", "Context full")
-    project.save_caption(4, "Keep this caption.")
+    project.save_generated_caption(3, paired("A blue mat,  \n"), "Context full")
+    project.save_caption(4, paired("Keep this caption."))
 
     assert project.apply_bulk_caption(" , yoga, indoors,  ", append=True, image_ids=[3, 1, 3, 2]) == 3
     assert project.apply_bulk_caption("yoga, indoors", append=True, image_ids=[1, 2, 3]) == 0
-    assert [project.caption_text(i) for i in (1, 2, 3, 4)] == [
+    assert [project.caption_body(i) for i in (1, 2, 3, 4)] == [
         "A studio portrait, yoga, indoors", "yoga, indoors", "A blue mat, yoga, indoors", "Keep this caption.",
     ]
     assert [entry.id for entry in DatasetProject.open(project.root).incomplete_captions()] == [3]
-    assert (exported / "Img-1.txt").read_text() == "A studio portrait,"
+    assert (exported / "Img-1.txt").read_text() == paired("A studio portrait,")
     assert project.apply_bulk_caption("replacement", image_ids=[]) == 0
     with pytest.raises(ValueError, match="Unknown image number: 99"):
         project.apply_bulk_caption("replacement", image_ids=[1, 99])
-    assert project.caption_text(1) == "A studio portrait, yoga, indoors"
-
-
-def test_bulk_truncation_only_updates_selected_captions_in_draft_order(tmp_path, counter):
-    project = DatasetProject.create(tmp_path / "draft")
-    source = source_image(tmp_path)
-    long_text = "long caption " * 40
-    project.import_images([source])
-    project.save_caption(1, long_text)
-    exported = project.finalize_in_project(counter)
-    for _ in range(4):
-        project.import_images([source])
-    project.save_caption(2, "Short caption.")
-    project.save_generated_caption(3, long_text + "continued", "Context full")
-    project.save_caption(4, "  \t\n")
-    project.save_caption(5, long_text)
-    calls = []
-
-    class TrimCounter:
-        def truncate(self, text):
-            calls.append(text)
-            if text.startswith(long_text):
-                return "long caption"
-            return text
-
-    assert project.truncate_captions(TrimCounter(), image_ids=[4, 3, 2, 1, 3]) == 2
-    assert calls == [long_text, "Short caption.", long_text + "continued"]
-    reopened = DatasetProject.open(project.root)
-    assert [reopened.caption_text(i) for i in range(1, 6)] == [
-        "long caption", "Short caption.", "long caption", "  \t\n", long_text,
-    ]
-    assert [entry.id for entry in reopened.incomplete_captions()] == [3]
-    assert (exported / "Img-1.txt").read_text() == long_text
-
-
-def test_bulk_truncation_aborts_on_tokenizer_failure_before_writing(tmp_path):
-    project = DatasetProject.create(tmp_path / "draft")
-    source = source_image(tmp_path)
-    project.import_images([source])
-    project.import_images([source])
-    project.save_caption(1, "First caption")
-    project.save_caption(2, "Second caption")
-
-    class FailingCounter:
-        def truncate(self, text):
-            if text == "Second caption":
-                raise RuntimeError("Tokenizer stopped")
-            return "First"
-
-    with pytest.raises(RuntimeError, match="Tokenizer stopped"):
-        project.truncate_captions(FailingCounter())
-    assert [project.caption_text(i) for i in (1, 2)] == ["First caption", "Second caption"]
+    assert project.caption_body(1) == "A studio portrait, yoga, indoors"
 
 
 def test_bulk_caption_rolls_back_text_and_status_when_metadata_write_fails(tmp_path, monkeypatch):
@@ -429,8 +445,8 @@ def test_bulk_caption_rolls_back_text_and_status_when_metadata_write_fails(tmp_p
     source = source_image(tmp_path)
     project.import_images([source])
     project.import_images([source])
-    project.save_caption(1, "First caption")
-    project.save_generated_caption(2, "Partial caption", "Context full")
+    project.save_caption(1, paired("First caption"))
+    project.save_generated_caption(2, paired("Partial caption"), "Context full")
 
     def fail_save():
         raise OSError("simulated project write failure")
@@ -439,7 +455,7 @@ def test_bulk_caption_rolls_back_text_and_status_when_metadata_write_fails(tmp_p
     with pytest.raises(OSError, match="simulated project write failure"):
         project.apply_bulk_caption("yoga")
     for draft in (project, DatasetProject.open(project.root)):
-        assert [draft.caption_text(i) for i in (1, 2)] == ["First caption", "Partial caption"]
+        assert [draft.caption_body(i) for i in (1, 2)] == ["First caption", "Partial caption"]
         assert [entry.caption_incomplete_reason for entry in draft.entries] == ["", "Context full"]
     assert not list(project.root.glob(".bulk-caption-*"))
 
@@ -450,19 +466,19 @@ def test_project_finalizations_expand_without_changing_earlier_snapshots(tmp_pat
     source2 = source_image(tmp_path, "second.png", color="blue")
     original_hashes = (sha256(source1), sha256(source2))
     project.import_images([source1])
-    project.save_caption(1, "First image.")
+    project.save_caption(1, paired("First image."))
     first = project.finalize_in_project(counter)
     assert first == project.root / "finalized" / "Dataset-1"
     first_bytes = {p.name: sha256(p) for p in first.iterdir()}
     project.import_images([source2])
-    project.save_caption(1, "Revised caption.")
-    project.save_caption(2, "Second image.")
+    project.save_caption(1, paired("Revised caption."))
+    project.save_caption(2, paired("Second image."))
     second = project.finalize_in_project(counter)
     assert second == project.root / "finalized" / "Dataset-2"
     assert len(verify_finalized(first)["entries"]) == 1
     assert len(verify_finalized(second)["entries"]) == 2
-    assert (first / "Img-1.txt").read_text() == "First image."
-    assert (second / "Img-1.txt").read_text() == "Revised caption."
+    assert (first / "Img-1.txt").read_text() == paired("First image.")
+    assert (second / "Img-1.txt").read_text() == paired("Revised caption.")
     assert {p.name: sha256(p) for p in first.iterdir()} == first_bytes
     assert (sha256(source1), sha256(source2)) == original_hashes
     assert len(DatasetProject.open(project.root).entries) == 2
@@ -472,7 +488,7 @@ def test_project_finalizations_expand_without_changing_earlier_snapshots(tmp_pat
 def test_project_finalization_rejects_unsafe_finalized_folder(tmp_path, counter, kind):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "Reviewed caption.")
+    project.save_caption(1, paired("Reviewed caption."))
     folder = project.root / "finalized"
     victim = tmp_path / "victim"
     victim.mkdir()
@@ -494,7 +510,7 @@ def test_project_finalization_rejects_unsafe_finalized_folder(tmp_path, counter,
 def test_project_finalization_rejects_symlinks_in_finalized_folder(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "Reviewed caption.")
+    project.save_caption(1, paired("Reviewed caption."))
     folder = project.root / "finalized"
     folder.mkdir()
     (folder / "Dataset-1").symlink_to(tmp_path / "outside", target_is_directory=True)
@@ -506,7 +522,7 @@ def test_project_finalization_rejects_symlinks_in_finalized_folder(tmp_path, cou
 def test_project_finalization_skips_existing_versions_and_preserves_other_files(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "Reviewed caption.")
+    project.save_caption(1, paired("Reviewed caption."))
     folder = project.root / "finalized"
     folder.mkdir()
     (folder / "Dataset-2").mkdir()
@@ -521,7 +537,7 @@ def test_concurrent_finalization_never_replaces_a_snapshot(tmp_path, counter):
     from concurrent.futures import ThreadPoolExecutor
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "Reviewed caption.")
+    project.save_caption(1, paired("Reviewed caption."))
     with ThreadPoolExecutor(max_workers=2) as executor:
         paths = list(executor.map(lambda _: project.finalize_in_project(counter), range(2)))
     assert set(paths) == {project.root / "finalized" / "Dataset-1", project.root / "finalized" / "Dataset-2"}
@@ -534,9 +550,9 @@ def test_bucket_finalization_keeps_each_resolution_trainable_and_revisioned(tmp_
     wide = source_image(tmp_path, "wide.png", size=(240, 120))
     project.import_images([square, wide])
     project.import_images([square])
-    long_caption = " ".join(["detail"] * 176)
+    long_caption = " ".join(["detail"] * 75)
     for number, caption in enumerate((long_caption, "Wide caption", "Another square"), 1):
-        project.save_caption(number, caption)
+        project.save_caption(number, paired(caption))
     legacy = project.finalize_in_project(counter)
 
     square_set, wide_set = project.finalize_buckets_in_project(counter)
@@ -551,13 +567,13 @@ def test_bucket_finalization_keeps_each_resolution_trainable_and_revisioned(tmp_
             assert sha256(path / entry["image"]) == sha256(project.image_path(entry["id"]))
             assert (path / entry["caption"]).read_text() == project.caption_text(entry["id"])
             assert "source" not in entry
-    assert verify_finalized(square_set)["entries"][0]["tokens"] == counter.count(long_caption).to_dict()
+    assert verify_finalized(square_set)["entries"][0]["caption_sections"]["description"]["tokens"] == counter.count(long_caption).to_dict()
 
-    project.save_caption(1, "Edited after export")
+    project.save_caption(1, paired("Edited after export"))
     newest = project.finalize_buckets_in_project(counter)
     assert [path.parent.name for path in newest] == ["Dataset-3", "Dataset-3"]
-    assert (square_set / "Img-1.txt").read_text() == long_caption
-    assert (newest[0] / "Img-1.txt").read_text() == "Edited after export"
+    assert (square_set / "Img-1.txt").read_text() == paired(long_caption)
+    assert (newest[0] / "Img-1.txt").read_text() == paired("Edited after export")
     assert project.finalized_datasets() == (*newest, square_set, wide_set, legacy)
     assert project.finalized_datasets(include_all=True) == (
         newest[0].parent, *newest, square_set.parent, square_set, wide_set, legacy,
@@ -573,8 +589,8 @@ def bucket_revision(tmp_path, counter):
         source_image(tmp_path, "square.png", size=(100, 100)),
         source_image(tmp_path, "wide.png", size=(200, 100)),
     ])
-    project.save_caption(1, "Square caption")
-    project.save_caption(2, " ".join(["detail"] * 176))
+    project.save_caption(1, paired("Square caption"))
+    project.save_caption(2, paired(" ".join(["detail"] * 75)))
     return project, project.finalize_buckets_in_project(counter)
 
 
@@ -651,13 +667,13 @@ def test_bucket_finalization_failure_never_publishes_a_partial_revision(tmp_path
         source_image(tmp_path, "square.png", size=(100, 100)),
         source_image(tmp_path, "wide.png", size=(200, 100)),
     ])
-    project.save_caption(1, "Square caption")
-    with pytest.raises(ValueError, match="Img-2.txt is empty"):
+    project.save_caption(1, paired("Square caption"))
+    with pytest.raises(ValueError, match="Img-2.txt:.*empty"):
         project.finalize_buckets_in_project(counter)
-    assert not list((project.root / "finalized").iterdir())
+    assert not (project.root / "finalized").exists() or not list((project.root / "finalized").iterdir())
     assert project.finalized_datasets() == ()
 
-    project.save_caption(2, "Wide caption")
+    project.save_caption(2, paired("Wide caption"))
     project.entries[1].width, project.entries[1].height = 1024, 1024
     with pytest.raises(ValueError, match="Invalid training image: Img-2.png"):
         project.finalize_buckets_in_project(counter)
@@ -669,7 +685,7 @@ def test_bucket_and_legacy_exports_share_revision_numbers_when_concurrent(tmp_pa
 
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "Reviewed caption")
+    project.save_caption(1, paired("Reviewed caption"))
     with ThreadPoolExecutor(max_workers=2) as executor:
         bucket_future = executor.submit(project.finalize_buckets_in_project, counter)
         legacy_future = executor.submit(project.finalize_in_project, counter)
@@ -684,7 +700,7 @@ def test_bucket_export_shortens_only_long_project_name_stem(tmp_path, counter):
     name = "写" * 85
     project = DatasetProject.create(tmp_path / validate_project_name(name))
     project.import_images([source_image(tmp_path, size=(100, 100))])
-    project.save_caption(1, "Reviewed caption")
+    project.save_caption(1, paired("Reviewed caption"))
     bucket, = project.finalize_buckets_in_project(counter)
     stem, suffix = bucket.name.rsplit(":", 1)
     assert name.startswith(stem) and 0 < len(stem) < len(name)
@@ -696,7 +712,7 @@ def test_bucket_export_shortens_only_long_project_name_stem(tmp_path, counter):
 def test_bucket_discovery_ignores_unpublished_and_unsafe_paths(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "Reviewed caption")
+    project.save_caption(1, paired("Reviewed caption"))
     good, = project.finalize_buckets_in_project(counter)
     finalized = project.root / "finalized"
     incomplete = finalized / "Dataset-2"
@@ -712,19 +728,22 @@ def test_bucket_discovery_ignores_unpublished_and_unsafe_paths(tmp_path, counter
     assert project.finalized_datasets() == (good,)
 
 
-def test_finalize_refuses_empty_but_seals_full_long_caption(tmp_path, counter):
+def test_finalize_refuses_empty_and_over_limit_captions(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
     destination = tmp_path / "out"
     with pytest.raises(ValueError, match="empty"):
         project.finalize(destination, counter)
     caption = " ".join(["word"] * 176)
-    project.save_caption(1, caption)
+    project.save_caption(1, paired(caption))
+    with pytest.raises(ValueError, match="maximum 77"):
+        project.finalize(destination, counter, allow_long_captions=True)
+    assert not destination.exists()
+    project.save_caption(1, paired(" ".join(["word"] * 75)))
     project.finalize(destination, counter)
-    assert (destination / "Img-1.txt").read_text() == caption
     row = verify_finalized(destination)["entries"][0]
-    assert row["tokens"]["clip_l"] == 178
-    assert row["tokens"]["clip_g"] == 178
+    assert row["caption_sections"]["description"]["tokens"]["clip_l"] == 77
+    assert row["caption_sections"]["description"]["tokens"]["clip_g"] == 77
     assert not list(tmp_path.glob(".out.*"))
 
 
@@ -737,7 +756,7 @@ def test_finalization_requires_exact_token_counter(tmp_path):
 def test_changed_pixels_require_recaptions_and_tampered_export_rejected(tmp_path, counter):
     project = DatasetProject.create(tmp_path / "draft")
     project.import_images([source_image(tmp_path)])
-    project.save_caption(1, "A red image.")
+    project.save_caption(1, paired("A red image."))
     output = project.finalize(tmp_path / "out", counter)
     (output / "Img-1.txt").write_text("Changed!")
     with pytest.raises(ValueError, match="integrity"):
@@ -757,7 +776,7 @@ def test_project_rejects_traversal_and_symlink_caption(tmp_path):
     victim.write_text("untouched")
     caption.symlink_to(victim)
     with pytest.raises(ValueError, match="regular local"):
-        project.save_caption(1, "damage")
+        project.save_caption(1, paired("damage"))
     assert victim.read_text() == "untouched"
 
 

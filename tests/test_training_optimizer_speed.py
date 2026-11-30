@@ -398,7 +398,7 @@ def test_cuda_tiny_all_components_training(tmp_path, monkeypatch, tiny_sdxl_mode
     Image.new("RGB", (64, 64), "purple").save(image)
     project = dataset.DatasetProject.create(tmp_path / "project")
     project.import_images([image])
-    project.save_caption(1, "a")
+    project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     run = tmp_path / "run"
     config = legacy_training_config(model_path=str(tiny_sdxl_model), dataset_path=str(finalized),
@@ -456,7 +456,7 @@ def test_cpu_text_cuda_training_resumes_with_two_images(tmp_path, monkeypatch, t
     project = dataset.DatasetProject.create(tmp_path / "project")
     project.import_images(images)
     for index in (1, 2):
-        project.save_caption(index, "a")
+        project.save_generated_bodies(index, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     config = legacy_training_config(model_path=str(tiny_sdxl_model), dataset_path=str(finalized),
                             output_dir=str(tmp_path / "resumed"), mode=mode, train_text_encoder=True,
@@ -519,7 +519,7 @@ def test_staging_write_failure_closes_temporary_store_and_saves_no_checkpoint(tm
     image = tmp_path / "original.png"
     Image.new("RGB", (64, 64), "purple").save(image)
     project = dataset.DatasetProject.create(tmp_path / "project")
-    project.import_images([image]); project.save_caption(1, "a")
+    project.import_images([image]); project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     stores = []
     original_init = DiskModuleStager.__init__
@@ -562,7 +562,7 @@ def test_cuda_frozen_vae_cache_preserves_training_and_uses_posterior_cache(tmp_p
     image = tmp_path / "original.png"
     Image.new("RGB", (64, 64), "purple").save(image)
     project = dataset.DatasetProject.create(tmp_path / "project")
-    project.import_images([image]); project.save_caption(1, "a")
+    project.import_images([image]); project.save_generated_bodies(1, {"description": "a", "tags": "a"})
     finalized = project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
     for cache in (True, False):
         run = tmp_path / ("cached" if cache else "uncached")

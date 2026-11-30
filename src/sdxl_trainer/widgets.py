@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import threading
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QSignalBlocker
 from PySide6.QtGui import QColor, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import file_dialogs
+from .caption_policy import LABELS as CAPTION_LABELS, check_caption_body
 from .theme import FILE_DIALOG_OPTIONS
 
 
@@ -81,6 +82,7 @@ CHOICES = {
 # The values are part of saved recipes and checkpoint identities; keep them
 # stable while giving the user plain-language choices in the interface.
 CHOICE_LABELS = {
+    "caption_policy": CAPTION_LABELS,
     "optimizer": {
         "adamw_disk": "Disk AdamW · FP32 moments / masters",
         "paged_adamw8bit": "Paged AdamW · 8-bit moments (direct weights)",
@@ -148,7 +150,7 @@ class ConfigForm(QWidget):
                 widget.setRange(float(field.metadata.get("min", -1e6)), float(field.metadata.get("max", 1e6)))
                 widget.setSingleStep(0.00001 if "lr" in name or "rate" in name else 0.05)
                 widget.setValue(value)
-            elif name in {"system_prompt", "user_prompt"}:
+            elif name in {"system_prompt", "user_prompt", "refine_system_prompt", "refine_user_prompt"}:
                 widget = SpellCheckedEditor(spell_checker) if spell_checker is not None else QPlainTextEdit()
                 widget.setPlainText(str(value))
                 widget.setMinimumHeight(110)
@@ -238,19 +240,140 @@ class SpellCheckedEditor(QPlainTextEdit):
         cursor = self.cursorForPosition(event.pos())
         cursor.select(QTextCursor.SelectionType.WordUnderCursor)
         word = cursor.selectedText()
-        if word and self.checker.available and not self.checker.check(word):
+        if not self.isReadOnly() and word and self.checker.available and not self.checker.check(word):
             suggestions = self.checker.suggest(word)[:8]
             spelling = menu.addMenu("Spelling suggestions")
             for suggestion in suggestions:
                 action = spelling.addAction(suggestion)
-                action.triggered.connect(lambda checked=False, s=suggestion, c=QTextCursor(cursor): c.insertText(s))
+                action.triggered.connect(lambda checked=False, s=suggestion, c=QTextCursor(cursor): self._replace_spelling(c, s))
             if not suggestions:
                 spelling.addAction("No suggestions").setEnabled(False)
         menu.exec(event.globalPos())
 
+    def _replace_spelling(self, cursor, text):
+        if not self.isReadOnly():
+            cursor.insertText(text)
+
 
 class CaptionEditor(SpellCheckedEditor):
+    limit_notice = Signal(str)
+
     def __init__(self, checker, parent=None):
         super().__init__(checker, parent)
         self.setPlaceholderText("Caption the processed image. Edits are saved automatically.")
         self.setMinimumHeight(130)
+        self.counter = None
+        self._requested_readonly = False
+        super().setReadOnly(True)
+        self._checking_limit = False
+        self._loading_caption = False
+        self._valid_text = ""
+        self._valid_position = 0
+        self.textChanged.connect(self._enforce_limit)
+        self.cursorPositionChanged.connect(self._remember_cursor)
+
+    def set_counter(self, counter):
+        self.counter = counter
+        super().setReadOnly(self._requested_readonly or counter is None)
+
+    def setReadOnly(self, readonly):
+        self._requested_readonly = bool(readonly)
+        super().setReadOnly(bool(readonly) or getattr(self, "counter", None) is None)
+
+    def load_caption(self, text):
+        """Load authoritative text without treating it as a user insertion."""
+        self._loading_caption = True
+        try:
+            self.setPlainText(text)
+            self._valid_text = text
+            self._valid_position = 0
+        finally:
+            self._loading_caption = False
+
+    def _remember_cursor(self):
+        if not self._checking_limit and self.toPlainText() == self._valid_text:
+            self._valid_position = self.textCursor().position()
+
+    def _fits(self, text):
+        try:
+            check_caption_body(text)
+            return self.counter.count(text).valid
+        except (ValueError, TypeError):
+            return False
+
+    def _candidate(self, text, cursor=None):
+        cursor = cursor or self.textCursor()
+        full = self.toPlainText().encode("utf-16-le")
+        return (full[:cursor.selectionStart() * 2].decode("utf-16-le") + text
+                + full[cursor.selectionEnd() * 2:].decode("utf-16-le"))
+
+    def keyPressEvent(self, event):
+        text = event.text()
+        control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        if self.counter is not None and not self.isReadOnly() and text and not control:
+            if text == "\r":
+                text = "\n"
+            if all(char >= " " or char == "\n" for char in text) and not self._fits(self._candidate(text)):
+                self.limit_notice.emit("77-token limit reached. Shorten or replace existing text to add more.")
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _replace_spelling(self, cursor, text):
+        if self.counter is not None and not self._fits(self._candidate(text, cursor)):
+            self.limit_notice.emit("Spelling replacement exceeds the 77-token limit.")
+            return
+        super()._replace_spelling(cursor, text)
+
+    def _enforce_limit(self):
+        if self._loading_caption or self._checking_limit or self.counter is None:
+            return
+        text = self.toPlainText()
+        if self._fits(text):
+            self._valid_text = text
+            self._valid_position = self.textCursor().position()
+            return
+        self._checking_limit = True
+        try:
+            with QSignalBlocker(self):
+                self.undo()
+                if self.toPlainText() != self._valid_text:
+                    self.setPlainText(self._valid_text)
+                cursor = self.textCursor()
+                cursor.setPosition(min(self._valid_position, self.document().characterCount() - 1))
+                self.setTextCursor(cursor)
+        finally:
+            self._checking_limit = False
+        self.limit_notice.emit("Caption must fit both CLIP tokenizers within 77 tokens. Model start/end markers are added automatically.")
+
+    def insertFromMimeData(self, source):
+        if self.isReadOnly() or self.counter is None or not source.hasText():
+            return super().insertFromMimeData(source)
+        cursor = self.textCursor()
+        full = self.toPlainText()
+        # QTextCursor offsets are UTF-16 positions.
+        encoded = full.encode("utf-16-le")
+        before = encoded[:cursor.selectionStart() * 2].decode("utf-16-le")
+        after = encoded[cursor.selectionEnd() * 2:].decode("utf-16-le")
+        inserted = source.text()
+        try:
+            check_caption_body(before + inserted + after)
+        except ValueError:
+            self.limit_notice.emit("Paste rejected: put only caption text in this field. Section headings and model markers are added automatically.")
+            return
+        if self._fits(before + inserted + after):
+            return super().insertFromMimeData(source)
+        from .tokens import _can_end_unicode_prefix
+        ends = [0] + [i for i in range(1, len(inserted) + 1) if _can_end_unicode_prefix(inserted, i)]
+        low, high = 0, len(ends)
+        while low < high:
+            middle = (low + high) // 2
+            if self._fits(before + inserted[:ends[middle]] + after):
+                low = middle + 1
+            else:
+                high = middle
+        end = ends[max(0, low - 1)]
+        while end and not self._fits(before + inserted[:end] + after):
+            end -= 1
+        if end:
+            cursor.insertText(inserted[:end])

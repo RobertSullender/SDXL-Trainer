@@ -35,6 +35,7 @@ class RemoteTokenCounter:
             self.metadata = result.get("metadata", {})
             if not isinstance(self.metadata, dict):
                 raise RuntimeError("Tokenizer runtime returned invalid tokenizer metadata.")
+            self.descriptor = result.get("descriptor")
         except BaseException:
             self.close()
             raise
@@ -52,7 +53,9 @@ class RemoteTokenCounter:
             if not chunk:
                 raise RuntimeError("Tokenizer runtime exited. Check the Python runtime and local model tokenizers.")
             self._buffer += chunk
-            if len(self._buffer) > 1024 * 1024:
+            # The two vocabulary/merge descriptors are about 3.4 MiB. They are
+            # returned once at startup so native caption edits need no IPC.
+            if len(self._buffer) > 16 * 1024 * 1024:
                 raise RuntimeError("Tokenizer runtime response exceeded the protocol size limit.")
         line, self._buffer = self._buffer.split(b"\n", 1)
         result = json.loads(line)
@@ -78,6 +81,16 @@ class RemoteTokenCounter:
         if not isinstance(prefix, str) or not text.startswith(prefix):
             raise RuntimeError("Tokenizer runtime returned an invalid shortened caption.")
         return prefix
+
+    def local_counter(self):
+        """Construct a lightweight exact counter from the startup descriptor."""
+        from .tokens import TokenCounter
+        return TokenCounter.from_descriptor(self.descriptor)
+
+    def to_descriptor(self):
+        if not isinstance(self.descriptor, dict):
+            raise RuntimeError("The tokenizer runtime did not export exact editor tokenizers.")
+        return self.descriptor
 
     def close(self):
         process = getattr(self, "process", None)
@@ -123,7 +136,8 @@ def main(argv=None):
     try:
         from .tokens import TokenCounter
         counter = TokenCounter.from_model(Path(args.model))
-        print(json.dumps({"ready": True, "max_length": 77, "metadata": counter.metadata}), flush=True)
+        print(json.dumps({"ready": True, "max_length": 77, "metadata": counter.metadata,
+                          "descriptor": counter.to_descriptor()}), flush=True)
         for line in sys.stdin:
             try:
                 request = json.loads(line)
@@ -133,6 +147,13 @@ def main(argv=None):
                     result = counter.count(text).to_dict()
                 elif action == "truncate":
                     result = {"text": counter.truncate(text)}
+                elif action == "caption":
+                    from .caption_policy import parse_caption, validate_caption
+                    policy = request.get("policy", "standard")
+                    document = parse_caption(text, policy)
+                    counts = validate_caption(document, policy, counter,
+                                              require_complete=request.get("require_complete", False))
+                    result = {"sections": {name: value.to_dict() for name, value in counts.items()}}
                 else:
                     raise ValueError(f"Unknown tokenizer action: {action!r}")
                 print(json.dumps(result), flush=True)

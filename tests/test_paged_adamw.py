@@ -91,7 +91,7 @@ def test_paged_resume_runtime_or_header_failure_preserves_run_config(tmp_path,mo
     config=TrainingConfig(model_path=str(tmp_path/'model'),dataset_path=str(tmp_path/'dataset'),output_dir=str(run),
                           resume_from=str(checkpoint),optimizer='paged_adamw8bit')
     config.save(run/'training-config.json');before=(run/'training-config.json').read_bytes()
-    info={'version':1,'step':1,'epoch':0,'batch_cursor':0,'config':_config_identity(config),
+    info={'version':2,'step':1,'epoch':0,'batch_cursor':0,'config':_config_identity(config),
           'dataset_fingerprint':'dataset','model_fingerprint':'model','original_max_steps':config.max_steps}
     (checkpoint/'checkpoint.json').write_text(json.dumps(info))
     for name in ('unet.safetensors','rng.pt'):(checkpoint/name).write_bytes(b'unchanged')
@@ -152,7 +152,7 @@ def test_native_cuda_paged_checkpoint_restores_managed_state(tmp_path,dtype):
     if not torch.cuda.is_available():pytest.skip('CUDA unavailable')
     if dtype==torch.bfloat16 and not torch.cuda.is_bf16_supported():pytest.skip('CUDA bf16 unavailable')
     from sdxl_trainer.training.paged_adamw import load_paged_runtime,probe_paged_runtime
-    override=os.environ.get('SDXL_TEST_BNB_CUDA_OVERRIDE','')
+    override=os.environ.get('SDXL_TEST_BNB_CUDA_OVERRIDE',TrainingConfig().paged_cuda_override)
     bnb,runtime=load_paged_runtime(override)
     probe_paged_runtime(bnb,{torch.float32:'fp32',torch.bfloat16:'bf16',torch.float16:'fp16'}[dtype])
     def make():
@@ -194,12 +194,15 @@ def test_native_cuda_paged_tiny_sdxl_two_images_and_resume(tmp_path,monkeypatch,
     files=[]
     for i,color in enumerate(('blue','purple')):
         p=tmp_path/f'{i}.png';Image.new('RGB',(64,64),color).save(p);files.append(p)
-    project=dataset.DatasetProject.create(tmp_path/'project');project.import_images(files)
-    project.save_caption(1,'a');project.save_caption(2,' '.join(['a']*151))
-    finalized=project.finalize_in_project(TokenCounter.from_model(tiny_sdxl_model))
-    values=dict(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),mode=mode,
+    project=dataset.DatasetProject.create(tmp_path/'project')
+    project.caption_counter=TokenCounter.from_model(tiny_sdxl_model)
+    project.import_images(files)
+    for entry in project.entries:
+        project.save_generated_bodies(entry.id,{'description':'a','tags':' '.join(['a']*75)})
+    finalized=project.finalize_in_project(project.caption_counter)
+    values=dict(model_path=str(tiny_sdxl_model),dataset_path=str(finalized),mode=mode,caption_policy='both',
         model_precision='bf16',precision='bf16',vae_precision='fp32',train_text_encoder=False,
-        device='cuda',optimizer='paged_adamw8bit',paged_cuda_override=os.environ.get('SDXL_TEST_BNB_CUDA_OVERRIDE',''),
+        device='cuda',optimizer='paged_adamw8bit',paged_cuda_override=os.environ.get('SDXL_TEST_BNB_CUDA_OVERRIDE',TrainingConfig().paged_cuda_override),
         batch_size=1,gradient_accumulation_steps=1,max_steps=2,save_every=1,warmup_steps=0,
         rank=2,lora_alpha=2,learning_rate=.01,monitor_gpu=False,profile_phases=False)
     config=legacy_training_config(**values,output_dir=str(tmp_path/'resumed'))

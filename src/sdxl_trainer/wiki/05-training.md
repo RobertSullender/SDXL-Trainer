@@ -16,7 +16,7 @@ The learning rate shown during warmup is the current rate, not necessarily the c
 
 Click **Save training settings** to store both methods' settings and the selected method in `training-settings.json` inside the open project's folder. Switching projects, closing the app, or starting training also saves the open project's training settings. Reopening the project restores its saved settings.
 
-Changing **Training method** remembers the current method's settings and restores the selected method's settings, including its run output folder and resume checkpoint. A method starts with its preset the first time it is selected. Both methods share the base model path, Diffusers file variant, and dataset path.
+Changing **Training method** remembers the current method's settings and restores the selected method's settings, including its run output folder and resume checkpoint. A method starts with its preset the first time it is selected. Both methods share the base model path, Diffusers file variant, dataset path, and training caption mode.
 
 In **Training → Files → Saved runs**, choose a run from the open project by name, method, and latest completed checkpoint step. Use **Resume checkpoint → Browse…** for a run outside the project or a specific checkpoint folder. Selecting a run loads its saved training settings and selects its latest completed checkpoint. Use **Checkpoint step** to choose an older step. If you pick an older step while using the original run's output, the app suggests a new folder. You can edit **Run output** to choose where training will save. The app restores your saved output choice when switching methods, reopening a project, or loading a recipe. [Resuming a checkpoint](07-checkpoints-and-export.md)
 
@@ -39,7 +39,7 @@ The preset selects the chosen method and restores its step counts and other cont
 
 ## Fast training defaults
 
-The fast LoRA and full fine-tune profiles train the UNet and freeze both text encoders and the VAE. Both use BF16 UNet and text weights and forward precision, an FP32 VAE, gradient checkpointing, and GPU saved activations. **Training caption context** stays **chunked**, so complete captions remain in use.
+The fast LoRA and full fine-tune profiles train the UNet and freeze both text encoders and the VAE. Both use BF16 UNet and text weights and forward precision, an FP32 VAE, gradient checkpointing, and GPU saved activations. Fast defaults preserve the training **Caption mode**. Each finalized image includes both Description and Tags, each within 77 tokens on both text encoders.
 
 Before optimizer steps begin, the worker prepares frozen image and text caches on GPU while the trainable model is still off GPU. Frozen components then move off the training GPU. Steps reuse cached conditioning instead of repeatedly decoding PNGs and running frozen models. **Frozen VAE cache sampling** defaults to **sample**, reusing one deterministic sampled latent per image. Choose **posterior** for a fresh latent on every visit. These sampling choices change training randomness.
 
@@ -57,7 +57,16 @@ VAE adaptation is experimental. It uses a separate pixel reconstruction, KL, and
 
 The two tokenizers always remain fixed. The trainer uses both encoders' penultimate hidden states and CLIP-G pooled conditioning, plus recorded size/crop conditioning. When training all aspect ratios, a run draws micro batches from across the selected buckets. Each micro batch contains images with the same dimensions.
 
-The default **chunked** caption context uses multiple independent native 77-position CLIP windows, each containing up to 75 caption tokens. The UNet receives concatenated CLIP-L and CLIP-G penultimate hidden states for every window; CLIP-G's first-window pooled output supplies SDXL pooled conditioning. Batch-only padding windows are masked. This preserves every token but does not give CLIP cross-window attention; compatible chunking is needed in inference software to use long prompts similarly. More windows increase memory and time. Optional **native** context uses just the first 75 content tokens per CLIP for a run. Saved caption files remain complete in either mode. See [Captioning and token counts](04-captioning.md).
+Under **Training → Training → Caption mode**, choose how each image is presented for this run. All four choices use the same finalized images and caption files. You can start another run with a different choice using the same export.
+
+| Caption mode | Text used for one image visit |
+| --- | --- |
+| Description Only (default) | Description |
+| Tags Only | Tags |
+| Alternate Description & Tags | Description on the first visit, Tags on the next, then repeat. Two complete passes expose each image with both sections. |
+| Both Description & Tags (Separate Windows) | Both sections encoded independently, Description first, with one image loss. Description supplies CLIP-G's pooled summary. |
+
+The trainer checks both sections before loading model weights, including when the run uses only one section. The 77-token limit includes BOS and EOS for each section on each tokenizer. [Captioning and token limits](04-captioning.md)
 
 ## Main controls
 
@@ -78,7 +87,7 @@ The default **chunked** caption context uses multiple independent native 77-posi
 | Gradient checkpointing | Recomputes activations during backward to reduce memory. Slower. |
 | Offload saved activations | Moves saved backward tensors to system RAM, adding transfers and RAM use. Off in fast defaults; enable to reduce VRAM pressure. |
 | Allow TF32 acceleration | Allows NVIDIA TF32 matmul/cuDNN paths with BF16 or FP16 forward. FP32 forward always disables TF32. This can change numerical results. |
-| Training caption context | `chunked` uses the complete caption and is the default. `native` uses the first 75 content tokens per tokenizer for training only. |
+| Caption mode | Select the training text from the completed caption pair. Description, Tags and Alternate use one window per image visit. Both uses two windows. |
 | Cache frozen text | Reuses embeddings when text encoders do not train; validated entries can remain in bounded CPU RAM. |
 | Cache frozen VAE | Enables the selected frozen-VAE cache. Bypassed when training the VAE. Posterior mode requires FP32 VAE computation. |
 | Frozen VAE cache sampling | `sample` reuses one deterministic sampled latent per image. `posterior` stores FP32 mean/log-variance and samples afresh on every visit. |
@@ -110,6 +119,6 @@ After each optimizer step, the app reports image throughput and phase wall times
 
 Cache preparation appears before optimizer-step progress. Its initial work depends on image count, bucket sizes, caption windows, and existing validated entries; it is not a stalled first optimizer step. With preparation disabled, the first visit encodes each uncached image/caption lazily. A run with **Train VAE** enabled does not reuse the frozen-VAE cache, and trainable text encoders bypass the text cache. Training those components can raise memory use and change speed considerably.
 
-Cache RAM limits, monitoring controls, gradient storage and final Diffusers shard target are performance options, so changing them does not by itself change a checkpoint's training configuration identity. Earlier compatible checkpoints can be resumed with their original model, dataset, learning settings, and total step count; loading an older recipe retains its legacy numerical behavior. Numerical selections such as caption context, fixed-sample versus posterior sampling, TF32, fused AdamW, precision, and optimizer are recorded for resume. Use the saved recipe when resuming; changing these selections requires a separate run. Cache preparation placement is also retained in run identity. Disk AdamW records its update backend and automatically preserves it when resuming; older checkpoints use their original CPU backend.
+Cache RAM limits, monitoring controls, gradient storage and final Diffusers shard target are performance options. Caption policy, strict conditioning version, section order and pooled-summary policy are part of checkpoint identity. New strict checkpoints preserve alternating visits across epoch boundaries, gradient accumulation, stop/resume and FP16 retries. For a run that used the retired Standard or chunked/native format, complete and finalize the caption pairs and start a new run. Completed model and LoRA files remain usable. Other numerical selections such as sampling, precision, optimizer, TF32 and fused updates must retain their saved values when resuming.
 
 See [Memory and optimizer](06-memory-and-optimizer.md) and [Checkpoints and export](07-checkpoints-and-export.md).
