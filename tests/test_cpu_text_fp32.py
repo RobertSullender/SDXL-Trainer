@@ -18,7 +18,7 @@ def test_fp32_cpu_text_option_validation_and_legacy_identity():
 
 
 def test_fp32_cpu_text_uses_native_backend_only_for_other_reduced_cpu_components(monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
     from sdxl_trainer.training import TrainingConfig, worker
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     monkeypatch.setattr(worker, '_run', lambda *args: torch.backends.mkldnn.enabled)

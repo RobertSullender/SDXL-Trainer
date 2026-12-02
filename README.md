@@ -6,36 +6,38 @@ Caption inference, crop review, and training run locally. After model and runtim
 
 The target system is Ubuntu 26.04.1 LTS with an NVIDIA RTX 5080 (16 GB VRAM) and 32 GB system RAM. Other configurations have not been validated.
 
-![SDXL-Trainer Dataset tab showing two selected images and the Manual Append control for Tags](docs/images/SDXL-Trainer-0.1.57.png)
+![The Dataset tab with the import controls above a synthetic mountain poster collection and the manual Tags editor](docs/images/SDXL-Trainer-0.1.63.png)
 
-**Version 0.1.57.** Write and revise full descriptions and tags in the draft. Use Tab to accept a suggestion from this project. When a section exceeds 77 tokens, you can shorten it yourself or approve trimming when you lock the image. See [validation results](VALIDATION.md).
+**Version 0.1.63.** The Dataset tab groups the import settings in one row. Use **Review Crops** to check the training images before import and **Study Dataset** to inspect captions, copies and resolution buckets before finalizing. [Dataset preparation guide](src/sdxl_trainer/wiki/03-dataset-preparation.md)
 
 ## Workflow
 
-1. In **Models & runtime**, download your chosen models or select existing local files. Presets include HauhauCS Qwen3.5-9B Uncensored Aggressive Q8_0, LM Studio Community Qwen3.5-9B Q8_0, their matching vision projectors, and the official SDXL Base 1.0 fp32 and fp16 Diffusers files. Downloads use pinned revisions and verify hashes. Model weights are separate from the installer. Use **Shared caption paths** to select the Qwen GGUF, vision projector, and llama.cpp server for new projects, then click **Save shared caption paths**.
-2. In **Dataset**, create a project and choose **Import files…** or **Import folder…**. Crop review starts enabled. Approve images individually or in batches, or turn review off for automatic bucket fitting. Click a processed image to inspect it at a larger size. Use the arrow keys to browse and Esc to return to its caption.
+1. In **Models & runtime**, download your chosen models or select existing local files. The library offers Qwen3.5-9B Q8_0 models from LM Studio Community and HauhauCS, their matching vision projectors, and the official fp32 and fp16 SDXL Base 1.0 Diffusers files. Downloads use pinned revisions and verify hashes. Model weights are separate from the installer. Use **Shared caption paths** to select the Qwen GGUF, vision projector, and llama.cpp server for new projects, then click **Save Shared Caption Paths**.
+2. In **Dataset**, click **New Project** or **Open Project**. Choose **Crop** to fill the training resolution or **Pad** to keep the whole image and set **Pad Color**. Select files or a folder to import. **Review Crops** starts enabled so you can approve images individually or in batches. Clear it for automatic bucket fitting. Click a processed image to enlarge it, use the arrow keys to browse, and press Esc to return to its caption.
 3. Enter a Description and Tags, or use **Gen-Description**, **Gen-Tags** or **Gen-Both** on the selected images. **Gen-Append** adds generated wording to the visible section after a comma. Switch to **Manual:Description/Tags** to append, prepend, fill empty fields or clear text on selected images. Ctrl-click or Shift-click to select multiple images. The main editor still edits the current image. See [Captioning and token limits](src/sdxl_trainer/wiki/04-captioning.md).
-4. Click **Finalize dataset** to export each resolution as a separate verified dataset, such as `finalized/Dataset-1/Photo-Realistic:1024X1024`. Each folder contains its manifest and one PNG/TXT pair per image. Finalizing again creates the next numbered revision. Every image needs text in both sections, even for a Description Only or Tags Only training run. Finalization checks both bodies with both tokenizers, verifies the prepared pixels and flags unfinished generation for review.
-5. Finalization selects the first bucket for training. In **Training → Files → Choose project dataset…**, pick a single bucket or **Dataset-N / All aspect ratios** for one run across that revision's buckets. Training reads the existing PNGs, captions, and manifests directly. To browse manually, select the revision folder for all its buckets or the folder containing `manifest.json` for an individual dataset. Older mixed-resolution snapshots also remain selectable. Choose LoRA or full training, review the fast defaults, check the configuration, and start. Frozen text and VAE caches are prepared before optimizer steps begin. Each method can use its own numbered output folder under `runs/` inside the project. Local phase timings and GPU utilization help identify bottlenecks. Stop requests finish an optimizer update and save a resumable checkpoint.
+4. Use **Study Dataset** to review the draft. For example, if you intend four caption variants per image, set **Expected copies per image** to `4`. Look for groups with only three entries and groups of four that repeat a caption in your chosen training mode. Click **Finalize Dataset** when ready to export each resolution as a separate verified dataset, such as `finalized/Dataset-1/Mountain-Posters:1024X1024`. Each folder contains its manifest and one PNG/TXT pair per image. Finalizing again creates the next numbered revision. Every image needs text in both sections, even for a Description Only or Tags Only training run. Finalization checks both bodies with both tokenizers, verifies the prepared pixels and flags unfinished generation for review.
+5. Finalization selects the first bucket for training. In **Training → Files → Choose Project Dataset**, pick a single bucket or **Dataset-N / All aspect ratios** for one run across that revision's buckets. Training reads the existing PNGs, captions, and manifests directly. To browse manually, select the revision folder for all its buckets or the folder containing `manifest.json` for an individual dataset. Older mixed-resolution snapshots also remain selectable. Choose LoRA or full training, review the fast defaults, check the configuration, and start. Frozen text and VAE caches are prepared before optimizer steps begin. Each method can use its own numbered output folder under `runs/` inside the project. Local phase timings and GPU utilization help identify bottlenecks. Stop requests finish an optimizer update and save a resumable checkpoint.
 6. Use the standalone adapter from a completed LoRA run, load the complete Diffusers pipeline, or convert the pipeline to a combined SDXL `.safetensors` checkpoint. **Training → Files** sets the final Diffusers shard target, which defaults to 512 MiB. Smaller shards can reduce temporary saving memory at the cost of more files. A single tensor can exceed the target.
 
 To import existing captions, select a local Diffusers SDXL model and put a matching UTF-8 file such as `photo.txt` beside `photo.jpg`. Give `**Description**` and `**Tags**` their own lines, including the asterisks. Import waits for the model’s two tokenizers automatically, even on the first image in a new project, and keeps the full text in the draft. Images with a missing or malformed TXT get two blank fields. With no model selected, you can still import images and caption them later.
 
-For large imports, crop-review decisions save inside the project in `crop-review.json`. Use **Save progress** or **Save and close**, then return with **Resume crops…** after a break or application restart. **Import approved images** adds finished images while other images remain pending, and imported entries leave the review list. Use **Enlarge crop…** for a larger interactive editor. **Zoom** offers Fit, 150%, 200%, 400%, and **Source pixels**, with scrollbars for panning. The **Display backdrop** slider and **Reset backdrop** change only the gray viewing background.
+For large imports, crop-review decisions save inside the project in `crop-review.json`. Use **Save Progress** or **Save and Close**, then return with **Resume Crops** after a break or application restart. **Import Approved Images** adds finished images while other images remain pending, and imported entries leave the review list. Use **Enlarge Crop** for a larger interactive editor. **Zoom** offers Fit, 150%, 200%, 400%, and **Source pixels**, with scrollbars for panning. The **Display backdrop** slider and **Reset Backdrop** change only the gray viewing background.
 
-After both fields contain text, **Lock Editing** saves the pair and protects it from typing, generation and bulk edits. If either section exceeds 77 tokens on either SDXL tokenizer, its counter turns red. Locking asks for approval to trim the overlong sections. Cancel keeps the full text editable. Unlock the pair before editing or re-cropping.
+The token counter turns red when a section exceeds 77 tokens on either SDXL tokenizer. You can keep editing or click **Trim:Description/Tags** to shorten both sections of the selected unlocked images. **Lock Editing** requires both fields to contain text and asks before shortening overlong sections. **Caption settings → Trim generated captions to 77 tokens** controls automatic trimming per project. New projects start with it enabled.
 
-Use **Re-crop Image** in the upper-right corner of the image preview to correct the pixels. The numbered draft caption keeps your Description and Tags, even if the source TXT has changed. Review the wording against the new crop.
+**Typing Suggestions** can be switched off on the Dataset page. **Tab** accepts a suggestion within the current tag or phrase, **Alt+Up/Down** chooses one, and plain **Up/Down** moves through caption lines. Use **Alt+D** for Description and **Alt+T** for Tags. Press **Ctrl+T** to trim both sections of the selected unlocked images, **Ctrl+L** to lock and **Ctrl+U** to unlock. In Manual mode, Description and Tags each keep their own pending bulk input as you switch tabs.
+
+Select one or more images and click **Re-Crop Image(s)** in the upper-right corner of the preview. Review the unlocked images and confirm the approved crops. The numbered draft caption keeps your Description and Tags, even if the source TXT has changed. Review the wording against the new crop.
 
 In **Caption settings**, choose the Description or Tags prompt preset to edit its generation and refinement instructions. Prompts are saved in the project. Shared Qwen model paths are available under **Models & runtime**.
 
-In **Training**, click **Save training settings** to store both training methods' settings and the selected method in the open project's `training-settings.json`. Switching projects, closing the app, or starting a run also saves the open project's training settings. To set the starting SDXL model and Diffusers file variant for new projects, use **Models & runtime → Local runtime → Save settings**.
+In **Training**, click **Save Training Settings** to store both training methods' settings and the selected method in the open project's `training-settings.json`. Switching projects, closing the app, or starting a run also saves the open project's training settings. To set the starting SDXL model and Diffusers file variant for new projects, use **Models & runtime → Local runtime → Save Settings**.
 
 Changing **Training method** restores that method's settings, including its learning rates, optimizer, step counts, output folder, and resume checkpoint. On first use, LoRA starts at a UNet learning rate of `1e-4` with fused AdamW. Full fine-tuning starts at `1e-6` with paged 8-bit AdamW and CUDA binary override `130`. Both methods share the project's model path, Diffusers file variant, dataset path, and caption mode.
 
 In **Training → Files**, choose a project run from **Saved runs**. Each entry includes its method and latest completed checkpoint step, such as **Run-2 · LoRA · Step 1,200**. Use **Resume checkpoint → Browse…** to open a run elsewhere. Selecting a run loads its saved training settings and shows its completed checkpoints in **Checkpoint step**, with the latest selected. Picking an older step suggests a new output folder when **Run output** points to the original run. Your own output choice stays in place when you change steps. Returning to the latest step restores the original run folder if the app's suggested output is still in use.
 
-Click **Reset all training settings** beside **Save training settings**, then choose **LoRA defaults** or **Full fine-tune defaults**. This restores the chosen method's preset, keeps its output folder, clears its resume selection, and saves immediately to the open project.
+Click **Reset All Training Settings** beside **Save Training Settings**, then choose **LoRA Defaults** or **Full Fine-Tune Defaults**. This restores the chosen method's preset, keeps its output folder, clears its resume selection, and saves immediately to the open project.
 
 The in-app **Offline wiki** explains the controls and workflow in more detail. Its pages are also in [src/sdxl_trainer/wiki](src/sdxl_trainer/wiki).
 
@@ -52,7 +54,7 @@ The `pytorch_lora_weights.safetensors` entry is a compatibility alias for the sa
 
 ## Fast training defaults
 
-New projects start with the LoRA performance defaults. **Fast training defaults** reapplies the performance selections for the current training method. It preserves model and dataset paths, learning rates, duration, seed, and captioning settings. With a project open, it saves the updated form to that project. With no project open, it updates the current form for a one-off run.
+New projects start with the LoRA performance defaults. **Fast Training Defaults** reapplies the performance selections for the current training method. It preserves model and dataset paths, learning rates, duration, seed, and captioning settings. With a project open, it saves the updated form to that project. With no project open, it updates the current form for a one-off run.
 
 | Setting | Fast selection |
 | --- | --- |
@@ -74,10 +76,12 @@ Fixed latent samples, BF16 weights, quantized optimizer moments, fused updates, 
 
 ## Install the Debian package
 
-Builds are placed in `dist/sdxl-trainer_0.1.57_amd64.deb` with a SHA256 sidecar. Generated installers are ignored by Git and are not included in a fresh GitHub clone; build one using [the packaging guide](packaging/README.md), or use an installer supplied separately. From the repository folder on the target machine:
+Each build places the installer and its SHA256 sidecar in `dist/`, which Git ignores. Use a separately supplied installer or build one from your clone. [Packaging guide](packaging/README.md)
+
+To install version 0.1.63, run the following command from the repository folder.
 
 ```bash
-sudo apt install ./dist/sdxl-trainer_0.1.57_amd64.deb
+sudo apt install ./dist/sdxl-trainer_0.1.63_amd64.deb
 ```
 
 Open **SDXL-Trainer** from the application menu. The package bundles a trimmed Qt desktop runtime, the lightweight tokenizers 0.22.2 engine for exact caption counts, and a pinned llama.cpp server with CUDA 12.8/cuBLAS libraries. System Python, standard desktop libraries, Pillow, and English spelling dictionaries are Debian dependencies. The NVIDIA driver must already work; the app does not replace drivers.
@@ -90,7 +94,7 @@ Close SDXL-Trainer after any active download or training task has finished, then
 
 ```bash
 cd ~/SDXL-Trainer
-sudo apt install ./dist/sdxl-trainer_0.1.57_amd64.deb
+sudo apt install ./dist/sdxl-trainer_0.1.63_amd64.deb
 ```
 
 APT upgrades the installed application. Model downloads remain in their existing library folder (normally `~/.local/share/sdxl-trainer/models`), and application settings remain in `~/.config/sdxl-trainer`. Previously saved application-wide caption paths appear under **Models & runtime → Shared caption paths**. For upgrades from releases before 0.1.20, the app brings previous application-wide caption preferences into the last-used project while keeping its project prompts. Model downloads remain in place. In an older Standard draft, plain captions appear under Description. Fill Tags, check both bodies against their token limits, and finalize again before training. Start a new run when moving from Standard or the old long-caption modes. Completed model and LoRA outputs remain usable.
@@ -110,7 +114,7 @@ python3 -m venv /path/to/sdxl-runtime
 /path/to/sdxl-runtime/bin/python -m pip install 'diffusers>=0.35,<0.40' 'transformers>=5,<6' 'tokenizers==0.22.2' 'peft>=0.17,<0.20' 'accelerate>=1.2,<2' 'safetensors>=0.5' 'numpy>=1.26' 'Pillow>=10'
 ```
 
-Use the official [PyTorch installation selector](https://pytorch.org/get-started/locally/) for the torch command, rather than assuming a CUDA wheel is compatible with every Python version. **Inspect runtime** reports imports, CUDA availability, GPU name, and compiled architectures. For a fully offline target, transfer a prepared environment or compatible wheels and install with pip's `--no-index --find-links` options. The app does not download Python packages during training.
+Use the official [PyTorch installation selector](https://pytorch.org/get-started/locally/) for the torch command, rather than assuming a CUDA wheel is compatible with every Python version. **Inspect Runtime** reports imports, CUDA availability, GPU name, and compiled architectures. For a fully offline target, transfer a prepared environment or compatible wheels and install with pip's `--no-index --find-links` options. The app does not download Python packages during training.
 
 The app's ML loads use `local_files_only=True` and offline environment flags. Captioning binds an authenticated managed server to `127.0.0.1`; it never sends images to Hugging Face. Network activity is confined to explicit model-library actions.
 
@@ -123,7 +127,9 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/python -m pytest
 ```
 
-Headless GUI checks use `QT_QPA_PLATFORM=offscreen`. Training tests skip when optional ML dependencies are unavailable. The training worker can also run without Qt:
+Headless GUI checks use `QT_QPA_PLATFORM=offscreen`. Training tests skip when optional ML dependencies are unavailable. [Validation results](VALIDATION.md)
+
+The training worker can also run without Qt.
 
 ```bash
 PYTHONPATH=src /path/to/sdxl-runtime/bin/python -m sdxl_trainer.training.worker --config recipe.json
@@ -152,18 +158,18 @@ See [packaging/README.md](packaging/README.md) for verified runtime preparation 
 ## Layout
 
 ```text
-Photo-Realistic/            # editable working dataset and its generated work
+Mountain-Posters/            # editable working dataset and its generated work
   project.json
   caption-prompts.json     # project-specific editable prompts
   crop-review.json        # saved crop review progress
   images/Img-1.png
          Img-1.txt
   finalized/Dataset-1/      # one export revision
-    Photo-Realistic:832X1216/
+    Mountain-Posters:832X1216/
       manifest.json
       Img-1.png
       Img-1.txt
-    Photo-Realistic:1024X1024/
+    Mountain-Posters:1024X1024/
       manifest.json
       Img-2.png
       Img-2.txt
@@ -175,7 +181,7 @@ Project source paths stay in the private working manifest and are omitted from f
 
 ## Purge a project
 
-Open the project and choose **Fully purge project…**. Review the folder and its contents, then type the project name to confirm. This permanently deletes everything inside the project folder: the working dataset, finalized snapshots, project-contained runs, checkpoints, outputs, and logs. The displayed training log is also cleared. Purge cannot be undone.
+Open the project and choose **Fully Purge Project**. Review the folder and its contents, then type the project name to confirm. This permanently deletes everything inside the project folder: the working dataset, finalized snapshots, project-contained runs, checkpoints, outputs, and logs. The displayed training log is also cleared. Purge cannot be undone.
 
 Original images, shared model files, and other files outside that folder remain untouched. Files you deliberately placed *inside* the folder are included in the purge. Older outputs saved elsewhere are not tracked or deleted; review and remove them separately if you no longer need them. Keep anything you want to retain outside the project before purging.
 

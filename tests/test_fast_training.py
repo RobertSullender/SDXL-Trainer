@@ -138,7 +138,7 @@ def test_cancel_during_preparation_keeps_zero_step_semantics(tiny_sdxl_model, tm
 
 
 def test_tf32_policy_is_explicit_and_restored(monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
     from sdxl_trainer.training import worker
     original = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     monkeypatch.setattr(worker, "_run", lambda *args: (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32))

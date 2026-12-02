@@ -260,7 +260,6 @@ class CaptionEditor(SpellCheckedEditor):
 
     def __init__(self, checker, parent=None):
         super().__init__(checker, parent)
-        self.setPlaceholderText("Caption the processed image. Edits are saved automatically.")
         self.setMinimumHeight(130)
         self.counter = None
         self._requested_readonly = False

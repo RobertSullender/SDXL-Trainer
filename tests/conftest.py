@@ -5,9 +5,20 @@ Closing that window leaves its C++ owner and single-shot timers alive until
 deferred deletion is delivered. Keep the session QApplication, but do not let
 those closed windows leak into a later test's settings or event processing.
 """
+import os
 import sys
 
 import pytest
+
+
+def pytest_configure():
+    # A fresh training worker selects this binary in preflight. Pytest shares
+    # one process, and Diffusers fixtures can import bitsandbytes at collection.
+    from sdxl_trainer.training.config import TrainingConfig
+
+    os.environ["BNB_CUDA_VERSION"] = os.environ.get(
+        "SDXL_TEST_BNB_CUDA_OVERRIDE", TrainingConfig().paged_cuda_override
+    )
 
 
 @pytest.fixture(autouse=True)

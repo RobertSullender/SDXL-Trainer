@@ -7,6 +7,8 @@ The installer includes a pinned native llama.cpp server, CPU backends, CUDA 12.8
 backend, CUDA runtime, cuBLAS, the Qt desktop libraries, and the small pinned tokenizers 0.22.2 engine needed for immediate exact caption limits.
 The installed NVIDIA driver remains a system prerequisite.
 
+The desktop uses the system libpng 1.6 runtime to read PNG transparency keys at their original precision. The Debian package declares `libpng16-16t64` as a dependency. Source installs on Ubuntu use the same library.
+
 After models and the training runtime are available locally, dataset preparation,
 crop review, captioning, training, and the bundled wiki work offline.
 
@@ -27,9 +29,9 @@ python3 scripts/prepare_llama.py --offline --output build/llama-runtime-new
 python3 scripts/build_deb.py --llama-dir build/llama-runtime-new
 ```
 
-The second command outputs `dist/sdxl-trainer_0.1.57_amd64.deb` and its SHA-256
+The second command outputs `dist/sdxl-trainer_0.1.63_amd64.deb` and its SHA-256
 checksum. The default package version and filename are read from
-`src/sdxl_trainer/__init__.py`. The commands shown use version 0.1.57.
+`src/sdxl_trainer/__init__.py`. The commands shown use version 0.1.63.
 Package assembly never downloads anything. It refuses an engine with
 a mismatched lock or changed files. Existing runtime output directories are
 never replaced. The `.deb` itself may be rebuilt as source changes.
@@ -50,8 +52,8 @@ headers, unused executables, model weights and ML Python libraries are excluded.
 To verify a package without installing or changing the computer:
 
 ```bash
-dpkg-deb --info dist/sdxl-trainer_0.1.57_amd64.deb
-dpkg-deb --extract dist/sdxl-trainer_0.1.57_amd64.deb build/package-smoke
+dpkg-deb --info dist/sdxl-trainer_0.1.63_amd64.deb
+dpkg-deb --extract dist/sdxl-trainer_0.1.63_amd64.deb build/package-smoke
 build/package-smoke/opt/sdxl-trainer/runtime/llama/llama-server --version
 ```
 

@@ -95,7 +95,7 @@ def test_fast_button_preserves_project_captions_caption_settings_and_experiment_
     assert (project.image_dir / "Img-1.txt").read_bytes() == caption_bytes
     assert (project.root / "project.json").read_bytes() == project_bytes
     assert window.caption_form.controls["system_prompt"].toPlainText() == "Describe exactly what is visible."
-    assert "trim_generated_captions" not in window.caption_form.controls
+    assert not window.caption_form.controls["trim_generated_captions"].isChecked()
     assert window.caption_form.controls["temperature"].value() == 0.61
     saved = json.loads((project.root / "training-settings.json").read_text())
     saved.pop("mode_profiles", None)

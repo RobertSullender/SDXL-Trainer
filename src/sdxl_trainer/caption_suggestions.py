@@ -13,12 +13,18 @@ from PySide6.QtWidgets import QListView
 from .widgets import CaptionEditor
 
 
+_SEPARATOR = re.compile(r"[,，;；.!?。！？\n]")
+
+
 def _phrases(document):
     tags = {" ".join(part.split()) for part in re.split(r"[,，;；\n]", document.tags) if part.strip()}
+    # A period can separate tags too. Keep the complete spelling available
+    # (e.g. "Dr. Example") and index the part one can type after the period.
+    tag_suffixes = {part.strip() for tag in tags for part in _SEPARATOR.split(tag)[1:] if part.strip()}
     sentences = re.split(r"(?<=[.!?。！？])\s+|\n+", document.description)
     clauses = (part for sentence in sentences for part in re.split(r"[,，;；]", sentence))
     phrases = {" ".join(part.split()) for part in (*sentences, *clauses)}
-    return tags | {phrase for phrase in phrases if any(char.isalnum() for char in phrase)}
+    return tags | tag_suffixes | {phrase for phrase in phrases if any(char.isalnum() for char in phrase)}
 
 
 class _Vocabulary:
@@ -74,8 +80,9 @@ class _ScanSignals(QObject):
 class ProjectSuggestions(QObject):
     dismissed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, enabled=True):
         super().__init__(parent)
+        self.enabled = enabled
         self.words = _Vocabulary()
         self._scan = None
         self._edits = {}
@@ -93,7 +100,7 @@ class ProjectSuggestions(QObject):
         self.words = _Vocabulary()
         self._edits = {}
         self._scan = None
-        if project is None or not project.entries:
+        if not self.enabled or project is None or not project.entries:
             return
         entries = tuple(project.entries)
         stop = self._scan = Event()
@@ -125,12 +132,14 @@ class ProjectSuggestions(QObject):
             self._scan = None
 
     def remember(self, image_id, document):
+        if not self.enabled:
+            return
         phrases = _phrases(document)
         self.words.update(image_id, phrases)
         if self._scan is not None:
             self._edits[image_id] = phrases
 
-    def complete(self, before):
+    def complete(self, before, after=""):
         # Use the longest matching phrase prefix. Fall back to a later word
         # so a tag also works inside a partially written sentence.
         if not self.words.max_length:
@@ -138,13 +147,18 @@ class ProjectSuggestions(QObject):
         # Keep an extra character so slicing within a word cannot create a
         # false boundary at the beginning of a long, unpunctuated sentence.
         tail = before[-(self.words.max_length + 1):]
-        segment = tail.rsplit("\n", 1)[-1]
-        for start in re.finditer(r"(?<![^\s,，;；.!?。！？])[^\s,，;；]", segment):
+        segment = _SEPARATOR.split(tail)[-1]
+        bounded = _SEPARATOR.search(after) is not None
+        for start in re.finditer(r"(?<!\S)\S", segment):
             prefix = segment[start.start():]
             if len(prefix) > self.words.max_length:
                 continue
             matches = list(self.words.matching(prefix))
             if matches:
+                if bounded:
+                    # A whole learned sentence can contain the next tag.
+                    # Offer just its first clause when other tags follow.
+                    matches = list(dict.fromkeys(_SEPARATOR.split(value, 1)[0].rstrip() for value in matches))
                 return prefix, matches
         return "", []
 
@@ -172,12 +186,14 @@ class SuggestingCaptionEditor(CaptionEditor):
 
     def _show_suggestions(self):
         cursor = self.textCursor()
-        if self.isReadOnly() or not self.hasFocus() or cursor.hasSelection():
+        if not self.suggestions.enabled or self.isReadOnly() or not self.hasFocus() or cursor.hasSelection():
             self.popup.hide()
             return
         before = QTextCursor(cursor)
         before.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        prefix, matches = self.suggestions.complete(before.selectedText())
+        after = QTextCursor(cursor)
+        after.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        prefix, matches = self.suggestions.complete(before.selectedText(), after.selectedText())
         if not prefix:
             self.popup.hide()
             return
@@ -205,7 +221,7 @@ class SuggestingCaptionEditor(CaptionEditor):
         prefix = self._prefix
         phrase = index.data()
         self.popup.hide()
-        if not self.suggestions.words.counts[phrase] or cursor.hasSelection():
+        if not self.suggestions.enabled or cursor.hasSelection():
             return
         # Qt uses UTF-16 cursor offsets. Replace the prefix, including the
         # rest of a partly edited word, while keeping subsequent caption text.
@@ -218,14 +234,19 @@ class SuggestingCaptionEditor(CaptionEditor):
             return
         end = QTextCursor(cursor)
         end.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        after = end.selectedText()
+        # Never select the existing separator, the next tag, or any part
+        # of the next sentence when completing in the middle of a caption.
+        after = _SEPARATOR.split(end.selectedText(), 1)[0]
         remainder = phrase[len(prefix):]
-        existing = re.match(r"[\w'-]*", after).group()
+        # A suggestion requested after a space must not replace the next
+        # word. Also preserve a count directly after an alphabetic prefix.
+        existing = ""
+        if (prefix[-1].isalnum() and after and prefix[-1].isdigit() == after[0].isdigit()):
+            existing = re.match(r"[\w'-]*", after).group()
         if remainder and after.startswith(remainder):
             existing = remainder
         else:
-            # The next word boundary or punctuation can already complete the
-            # suggestion, e.g. "A quiet v|. Next" -> "A quiet village. Next".
+            # Reuse a matching suffix inside this clause, e.g. "b| sky".
             following = after[len(existing):]
             if following:
                 for boundary in re.finditer(r"[\W_]", remainder):
@@ -239,14 +260,13 @@ class SuggestingCaptionEditor(CaptionEditor):
         self.setTextCursor(cursor)
 
     def event(self, event):
-        if (event.type() == QEvent.Type.KeyPress and hasattr(self, "popup")
-                and self.popup.isVisible() and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+        if event.type() == QEvent.Type.KeyPress and hasattr(self, "popup") and self.popup.isVisible():
             key = event.key()
-            if key == Qt.Key.Key_Tab:
+            if key == Qt.Key.Key_Tab and event.modifiers() == Qt.KeyboardModifier.NoModifier:
                 self._accept_suggestion()
-            elif key == Qt.Key.Key_Escape:
+            elif key == Qt.Key.Key_Escape and event.modifiers() == Qt.KeyboardModifier.NoModifier:
                 self.popup.hide()
-            elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and event.modifiers() == Qt.KeyboardModifier.AltModifier:
                 step = 1 if key == Qt.Key.Key_Down else -1
                 row = (self.popup.currentIndex().row() + step) % self._options.rowCount()
                 self.popup.setCurrentIndex(self._options.index(row))
@@ -260,6 +280,10 @@ class SuggestingCaptionEditor(CaptionEditor):
         return super().event(event)
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Alt and self.popup.isVisible():
+            # Qt sends the modifier press separately before Alt+Up/Down.
+            event.accept()
+            return
         super().keyPressEvent(event)
         if (event.text() and event.text().isprintable() or event.key() == Qt.Key.Key_Backspace) and not (
                 event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)):

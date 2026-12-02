@@ -16,21 +16,35 @@ Select an image and click **Description** or **Tags** to edit that section. You 
 
 In **Generate:Description/Tags**, **Gen-Description** replaces Description, **Gen-Tags** replaces Tags, and **Gen-Both** requests each in turn. The pair is saved together when both requests succeed. Each request uses its own project prompt and the processed PNG. A failed or cancelled second request preserves that image's previous pair.
 
-**Gen-Append** adds generated words to the visible section of each selected, unlocked image. A comma and space separate the existing wording from the full addition. An empty field receives the generated text directly.
+**Gen-Append** adds generated words to the visible section of each selected, unlocked image. A comma and space separate the existing wording from the addition. An empty field receives the generated text directly.
 
-**Refine Description** or **Refine Tags** revises existing wording in the visible section using the finished crop. **Fill empty sections** generates whichever fields are missing across the entire unlocked draft. Under **Caption settings → Prompt preset**, choose Description or Tags to edit the corresponding generation and Refine prompts for that project.
+**Refine Description** or **Refine Tags** revises existing wording in the visible section using the finished crop. **Fill Empty Sections** generates whichever fields are missing across the entire unlocked draft. Under **Caption settings → Prompt preset**, choose Description or Tags to edit the corresponding generation and Refine prompts for that project.
+
+The Description preset asks for concise visible details in sentences. The Tags preset asks for comma-separated terms. For example, the same studio photo could use “A blue ceramic mug sits on a wooden table in soft window light.” for Description and “Blue Mug, Ceramic, Wooden Table, Soft Window Light” for Tags. Refine starts from the existing section text and the prepared image. Review its output before locking the caption.
+
+Open a project to edit these presets. **Reset System Prompt** and **Reset User Prompt** restore the selected preset’s generation instructions. The Refine reset buttons restore its refinement instructions. **Reset All Caption Settings** restores both presets and the generation controls, including 77-token trimming, while retaining the selected model, projector and server paths. **Save Caption Settings** saves the form to the open project.
 
 ## Manual edits and suggestions
 
-Click the main Description or Tags field to edit the current image. Suggestions come from saved tags, sentences and clauses in this project. For example, type “soft l” to reuse “Soft lighting” from another image. The main editors and the Manual bulk field share these suggestions. Use the arrow keys to choose a suggestion and **Tab** to insert it. Press **Esc** to dismiss the list. Accepted wording stays editable.
+Click the main Description or Tags field to edit the current image. **Typing Suggestions** offers saved tags and phrases from this project in the main editors and the Manual bulk field. Type “soft l” to reuse “Soft lighting” from another image. Use **Alt+Up** or **Alt+Down** to choose a suggestion, **Tab** to insert it and **Esc** to dismiss the list. Up and Down move the caret through the caption’s lines. You can turn suggestions off on the Dataset page.
 
-To edit several images, Ctrl-click or Shift-click them in the draft and switch to **Manual:Description/Tags**. Choose the Description or Tags tab. The lower text box applies to that section of the selected, unlocked images. **Append** is the default. **Prepend** inserts at the beginning. **Fill empty** writes only to blank fields. **Clear** asks for confirmation every time. The Apply button shows the action, section and eligible count. After a successful application, the lower text box clears.
+To edit several images, Ctrl-click or Shift-click them in the draft and switch to **Manual:Description/Tags**. Each tab has its own lower text box, so you can switch tabs and come back to an unfinished bulk edit. **Append** is the default. **Prepend** inserts at the beginning. **Fill empty** writes only to blank fields. **Clear** asks for confirmation every time. The Apply button shows the action, section and eligible count. After a successful application, the active lower text box clears.
 
 ## Editing beyond 77 tokens
 
-The counter shows the current section’s exact length on CLIP-L and CLIP-G. It turns red when either count exceeds 77. You can keep typing, pasting, deleting, switching images and saving the draft while over the limit. Imported and generated text also retain their full wording.
+The counter shows the current section’s exact length on CLIP-L and CLIP-G. It turns red when either count exceeds 77. You can keep typing, pasting, deleting, switching images and saving the draft while over the limit. Paired captions are imported in full.
 
-When both fields contain text, choose **Lock Editing** to protect the pair. A pair that fits locks immediately. If either section is too long, approve shortening to keep the fitting prefix and lock the pair, or cancel to keep editing the full text. Only overlong sections are shortened. The limit for each training section is 75 content tokens plus the beginning and end markers. Headings do not count. Finalization checks both fields and requires them to fit, whether locked or unlocked.
+Choose **Trim:Description/Tags** to shorten overlong sections on the selected unlocked images. Each section has room for 75 content tokens plus its beginning and end markers. Headings are excluded from the count. **Lock Editing** requires both fields to contain text. If a selected caption is too long, you can approve shortening before locking, or cancel and keep editing. Finalization checks both fields on every image.
+
+**Caption settings → Trim generated captions to 77 tokens** applies to generation, Refine and Fill Empty Sections. With this option on, Gen-Append adds only wording that fits alongside the existing text. If no words fit, it keeps the original field. New projects enable automatic trimming. Existing projects retain their saved choice, and projects from 0.1.57 without a saved choice keep full generated text until you enable it.
+
+| Dataset shortcut | Action |
+| --- | --- |
+| Ctrl+T | Trim Description and Tags for the selected unlocked images |
+| Ctrl+L | Lock editing for the selection |
+| Ctrl+U | Unlock editing for the selection |
+| Alt+D | Focus Description |
+| Alt+T | Focus Tags |
 
 For a paired TXT import, use the exact heading lines in the example above, including the asterisks. Select a local SDXL model to import the text with its tokenizers. A missing or malformed TXT, or importing without a model selected, leaves the draft fields blank.
 

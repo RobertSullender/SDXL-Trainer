@@ -2,7 +2,7 @@
 
 ## Downloading models
 
-**Models & runtime → Model downloads** connects to the internet when you inspect or download model files. Choose a preset, inspect its repository, review selected filenames and sizes, then click **Download selected files**.
+**Models & runtime → Model downloads** connects to the internet when you inspect or download model files. Choose a preset, inspect its repository, review selected filenames and sizes, then click **Download Selected Files**.
 
 Inspection resolves a branch to an exact repository commit. Downloads use that commit and verify the published content hashes before accepting a file. Interrupted transfers keep a partial file and its metadata so the same revision can resume. Finished files are never silently replaced. Keep a library folder with adequate free space.
 
@@ -20,13 +20,13 @@ Models already on disk can be selected directly. The app does not require anothe
 
 ## Shared caption paths
 
-In **Models & runtime → Shared caption paths**, choose the Qwen GGUF, its matching vision projector (mmproj), and the llama.cpp server. Click **Save shared caption paths**. New projects start with these paths. To use different files for a project, change them in **Caption settings** and click **Save caption settings**.
+In **Models & runtime → Shared caption paths**, choose the Qwen GGUF, its matching vision projector (mmproj), and the llama.cpp server. Click **Save Shared Caption Paths**. New projects start with these paths. To use different files for a project, change them in **Caption settings** and click **Save Caption Settings**.
 
 Downloading caption model files fills the corresponding shared paths and selects the files for the open project.
 
 ## Shared SDXL training model
 
-In **Models & runtime → Local runtime**, choose the shared Diffusers SDXL base model and matching file variant, then click **Save settings**. New projects start with these choices and built-in training defaults. To choose a different model or variant for a project, use **Training → Files**, then click **Save training settings**.
+In **Models & runtime → Local runtime**, choose the shared Diffusers SDXL base model and matching file variant, then click **Save Settings**. New projects start with these choices and built-in training defaults. To choose a different model or variant for a project, use **Training → Files**, then click **Save Training Settings**.
 
 ## The bundled caption engine
 
@@ -38,7 +38,7 @@ Your NVIDIA driver must support the bundled CUDA runtime. Check that `nvidia-smi
 
 PyTorch is installed in a separate local Python environment. Choose its Python executable under **Local runtime**. This keeps the desktop independent of GPU-library changes and lets you use an existing compatible environment.
 
-**Inspect runtime** checks Python, torch, Diffusers, Transformers, PEFT, safetensors, Pillow, CUDA availability, and compiled GPU architectures. RTX 5080 requires a Blackwell-capable torch build, normally CUDA 12.8 or later. CPU-only torch cannot train on your NVIDIA GPU. Training also requires NumPy and Accelerate; install the complete dependencies listed in the repository README. Strict caption editing uses Transformers 5 with the pinned tokenizers 0.22.2 engine. The runtime exports the model's exact tokenizer backends; the small desktop engine uses these same assets without loading model weights.
+**Inspect Runtime** checks Python, torch, Diffusers, Transformers, PEFT, safetensors, Pillow, CUDA availability, and compiled GPU architectures. RTX 5080 requires a Blackwell-capable torch build, normally CUDA 12.8 or later. CPU-only torch cannot train on your NVIDIA GPU. Training also requires NumPy and Accelerate; install the complete dependencies listed in the repository README. Strict caption editing uses Transformers 5 with the pinned tokenizers 0.22.2 engine. The runtime exports the model's exact tokenizer backends; the small desktop engine uses these same assets without loading model weights.
 
 Use an official PyTorch build that supports the selected Python version. See the repository README for setup commands. An offline machine can use a prepared environment or a local wheel directory. No package installation happens during training.
 

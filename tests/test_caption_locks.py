@@ -126,12 +126,12 @@ def test_bulk_edits_skip_locked_captions_before_reading_or_editing_them(
     project.set_caption_locked(1, True)
     locked_path = project.image_dir / "Img-1.txt"
     before = locked_path.read_bytes()
-    original_read = Path.read_text
+    original_read = dataset._read_caption_file
     def guarded_read(path, *args, **kwargs):
         if path == locked_path:
             pytest.fail("Bulk caption edits must not read a locked caption")
         return original_read(path, *args, **kwargs)
-    monkeypatch.setattr(Path, "read_text", guarded_read)
+    monkeypatch.setattr(dataset, "_read_caption_file", guarded_read)
     if operation == "clear":
         count = project.clear_captions([1, 2, 3])
     else:

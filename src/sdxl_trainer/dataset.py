@@ -1,7 +1,7 @@
 """Non-destructive image preparation and sealed, verifiable dataset snapshots."""
 from __future__ import annotations
 
-from contextlib import ExitStack, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from functools import cache
@@ -87,6 +87,39 @@ def _atomic_text(path: Path, text: str) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+@contextmanager
+def _stage_caption_texts(root: Path, replacements: dict[Path, str]):
+    """Stage all requested captions and restore any published files on failure."""
+    if not replacements:
+        yield lambda: None
+        return
+    stage = Path(tempfile.mkdtemp(prefix=".bulk-caption-", dir=root))
+    published = []
+    keep_stage = False
+
+    def publish():
+        for path in replacements:
+            os.replace(stage / f"new-{path.name}", path)
+            published.append(path)
+
+    try:
+        for path, text in replacements.items():
+            _atomic_text(stage / f"new-{path.name}", text)
+            os.link(path, stage / path.name, follow_symlinks=False)
+        yield publish
+    except BaseException as exc:
+        try:
+            for path in reversed(published):
+                os.replace(stage / path.name, path)
+        except BaseException as rollback_exc:
+            keep_stage = True
+            raise RuntimeError(f"Caption update failed and recovery files remain in {stage}: {rollback_exc}") from exc
+        raise
+    finally:
+        if not keep_stage:
+            shutil.rmtree(stage)
+
+
 def _write_json(path: Path, value: Any) -> None:
     _atomic_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
@@ -100,22 +133,21 @@ def _safe_child(root: Path, filename: str) -> Path:
     return path
 
 
+def _read_caption_file(path: Path, *, encoding="utf-8", newline=None) -> str:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError(f"Caption must be a regular file: {path.name}")
+    # Recheck the opened file in case a caption was replaced with a link or FIFO.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding=encoding, newline=newline) as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Caption must be a regular file: {path.name}")
+        return stream.read()
+
+
 def _read_caption_sidecar(source: Path) -> str:
     """An absent or unusable sidecar never disqualifies its image."""
-    path = source.with_suffix(".txt")
     try:
-        # Opening without following links and in nonblocking mode also handles
-        # a sidecar replaced with a link or FIFO while the import is running.
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return ""
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return ""
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                return stream.read().decode("utf-8-sig")
-        finally:
-            os.close(fd)
+        return _read_caption_file(source.with_suffix(".txt"), encoding="utf-8-sig", newline="")
     except (OSError, UnicodeError):
         return ""
 
@@ -206,19 +238,36 @@ def _check_single_image(opened: Image.Image, source: Path) -> None:
 
 def _decode_source_image(opened: Image.Image, source: Path, color: tuple[int, int, int]) -> Image.Image:
     _check_single_image(opened, source)
+    alpha = None
+    if opened.format == "PNG" and opened.mode != "P" and "transparency" in opened.info:
+        from .png_alpha import color_key_alpha
+        alpha = color_key_alpha(opened.fp.fileno(), opened.size)
     opened.load()
     profile = opened.info.get("icc_profile")
     oriented = ImageOps.exif_transpose(opened)
-    alpha = oriented.getchannel("A") if "A" in oriented.getbands() else None
     if oriented.mode == "P" and "transparency" in oriented.info:
-        alpha = oriented.convert("RGBA").getchannel("A")
+        oriented = oriented.convert("RGBA")
+    if alpha is not None:
+        orientation = opened.getexif().get(ExifTags.Base.Orientation, 1)
+        if orientation != 1:
+            alpha.getexif()[ExifTags.Base.Orientation] = orientation
+            ImageOps.exif_transpose(alpha, in_place=True)
+    elif "A" in oriented.getbands():
+        alpha = oriented.getchannel("A")
     if profile:
         try:
             color_image = oriented.convert("RGB") if oriented.mode in {"RGBA", "P"} else oriented
+            if opened.format == "PNG" and color_image.mode == "I":
+                # Older Pillow decoders expose unsigned 16-bit PNGs as 32-bit I.
+                color_image = color_image.convert("I;16")
             rgb = ImageCms.profileToProfile(color_image, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
                                             ImageCms.createProfile("sRGB"), outputMode="RGB")
         except (ImageCms.PyCMSError, OSError, ValueError) as exc:
             raise ValueError(f"Cannot safely convert embedded color profile in {source.name}: {exc}") from exc
+    elif opened.format == "PNG" and oriented.mode in {"I;16", "I;16B", "I"}:
+        # Integer-to-RGB conversion in Pillow clips samples above 255. Map the
+        # complete unprofiled 16-bit PNG range to the nearest 8-bit level.
+        rgb = oriented.convert("I").point(lambda sample: sample / 257 + 0.5).convert("RGB")
     else:
         rgb = oriented.convert("RGB")
     if alpha is not None:
@@ -593,51 +642,67 @@ class DatasetProject:
 
     def recrop_image(self, entry_id: int, crop: ApprovedCrop, fit: str | None = None,
                      background: str | None = None, *, allow_upscale: bool = True) -> bool:
-        """Re-crop the original pixels while keeping the current draft caption.
+        """Re-crop a single draft image and report whether its pixels changed."""
+        return self.recrop_images({entry_id: crop}, fit, background, allow_upscale=allow_upscale)[entry_id]
 
-        If saving fails, restore the prior draft PNG and crop metadata.
-        """
+    def recrop_images(self, crops: dict[int, ApprovedCrop], fit: str | None = None,
+                      background: str | None = None, *, allow_upscale: bool = True) -> dict[int, bool]:
+        """Prepare every approved crop before replacing any PNG or updating the manifest."""
+        if not crops:
+            return {}
         self._validate_entries()
-        entry = self._entry(entry_id)
-        if entry.caption_locked:
-            raise ValueError(f"Unlock the caption for {entry.image} before re-cropping it.")
-        source = crop.source.path.resolve()
-        if source == self.root or self.root in source.parents:
-            raise ValueError("Re-crop from the original file outside the working project.")
-        _assert_crop_source_current(crop.source)
-        _validate_crop_box(crop.source.size, crop.box)
-        image = self.image_path(entry_id)
+        entries = {entry.id: entry for entry in self.entries}
+        for entry_id in crops:
+            if entry_id not in entries:
+                raise ValueError(f"Unknown image number: {entry_id}")
+            if entries[entry_id].caption_locked:
+                raise ValueError(f"Unlock the caption for {entries[entry_id].image} before re-cropping it.")
         manifest = self.root / "project.json"
         if manifest.is_symlink() or not manifest.is_file():
             raise ValueError("Project metadata must be a regular local file.")
-        if sha256(image) != entry.image_sha256:
-            raise ValueError("Draft image changed outside the application. Restore it before re-cropping.")
         stage = Path(tempfile.mkdtemp(prefix=".recrop-", dir=self.root))
         keep_stage = False
-        old_entries = list(self.entries)
-        backed_up = []
+        old_entries = self.entries
+        updated = {}
+        changed = {}
+        replaced = []
         try:
-            metadata = _prepare_image(source, stage / "new.png", fit or entry.fit,
-                                      entry.background if background is None else background,
-                                      allow_upscale=allow_upscale, approved_crop=crop)
-            _assert_crop_source_current(crop.source)
-            new_hash = sha256(stage / "new.png")
-            changed = new_hash != entry.image_sha256
-            updated = replace(entry, source=str(source), image_sha256=new_hash,
-                              source_crop_box=list(crop.box), source_identity=list(crop.source.identity),
-                              **metadata)
-            for path, name in ((image, "image.before"), (manifest, "project.before")):
-                os.link(path, stage / name, follow_symlinks=False)
-                backed_up.append((path, stage / name))
+            for entry_id, crop in crops.items():
+                entry = entries[entry_id]
+                source = crop.source.path.resolve()
+                if source == self.root or self.root in source.parents:
+                    raise ValueError("Re-crop from the original file outside the working project.")
+                _assert_crop_source_current(crop.source)
+                _validate_crop_box(crop.source.size, crop.box)
+                image = _safe_child(self.image_dir, entry.image)
+                if sha256(image) != entry.image_sha256:
+                    raise ValueError(f"{entry.image} changed outside the application. Restore it before re-cropping.")
+                prepared = stage / entry.image
+                metadata = _prepare_image(source, prepared, fit or entry.fit,
+                                          entry.background if background is None else background,
+                                          allow_upscale=allow_upscale, approved_crop=crop)
+                new_hash = sha256(prepared)
+                changed[entry_id] = new_hash != entry.image_sha256
+                updated[entry_id] = replace(entry, source=str(source), image_sha256=new_hash,
+                                            source_crop_box=list(crop.box), source_identity=list(crop.source.identity),
+                                            **metadata)
+                os.link(image, stage / (entry.image + ".before"), follow_symlinks=False)
+            for crop in crops.values():
+                _assert_crop_source_current(crop.source)
+            os.link(manifest, stage / "project.before", follow_symlinks=False)
             try:
-                os.replace(stage / "new.png", image)
-                self.entries = [updated if candidate.id == entry_id else candidate for candidate in self.entries]
+                for entry in updated.values():
+                    image = self.image_dir / entry.image
+                    os.replace(stage / entry.image, image)
+                    replaced.append(image)
+                self.entries = [updated.get(entry.id, entry) for entry in old_entries]
                 self.save()
             except BaseException as exc:
                 self.entries = old_entries
                 try:
-                    for path, backup in backed_up:
-                        os.replace(backup, path)
+                    for image in replaced:
+                        os.replace(stage / (image.name + ".before"), image)
+                    os.replace(stage / "project.before", manifest)
                 except BaseException as rollback_exc:
                     keep_stage = True
                     raise RuntimeError(f"Re-crop failed and recovery files remain in {stage}: {rollback_exc}") from exc
@@ -660,7 +725,7 @@ class DatasetProject:
         return self._entry_caption_text(self._entry(entry_id))
 
     def _entry_caption_text(self, entry: DatasetEntry) -> str:
-        text = _safe_child(self.image_dir, entry.caption).read_text(encoding="utf-8")
+        text = _read_caption_file(_safe_child(self.image_dir, entry.caption))
         if self.legacy_plain_captions and not has_section_headers(text):
             return CaptionDocument(description=text).serialize("both")
         return text
@@ -705,54 +770,76 @@ class DatasetProject:
                 raise
 
     def set_caption_locked(self, entry_id: int, locked: bool, *, approve_trim: bool = False) -> None:
-        """Lock a complete pair, shortening overflowing sections only with approval."""
+        self.set_captions_locked([entry_id], locked, approve_trim=approve_trim)
+
+    def set_captions_locked(self, image_ids: Iterable[int], locked: bool, *, approve_trim: bool = False) -> int:
+        """Check the entire selection before committing lock state or shortened text."""
         if type(locked) is not bool:
             raise ValueError("Caption lock status must be true or false.")
-        entry = self._entry(entry_id)
-        previous = entry.caption_locked
-        if previous == locked:
-            return
-        shortened = None
+        entries = [entry for entry in self._caption_entries(tuple(image_ids)) if entry.caption_locked != locked]
+        if not entries:
+            return 0
+        replacements = {}
+        warnings = []
         if locked:
-            document = self.caption_document(entry_id)
-            if not (document.description.strip() and document.tags.strip()):
-                raise ValueError("Fill both Description and Tags before locking editing.")
             counter = self.caption_counter
             if counter is None:
                 raise ValueError("Load both SDXL tokenizers to check caption length before locking.")
-            counts = {name: counter.count(document.body(name)) for name in ("description", "tags")}
-            overflowing = [name for name, count in counts.items() if not count.valid]
-            if overflowing and not approve_trim:
-                details = "\n".join(f"{name.title()} · CLIP-L {counts[name].clip_l}/77 · CLIP-G {counts[name].clip_g}/77"
-                                    for name in overflowing)
-                raise CaptionTrimRequired(f"{entry.image} exceeds the 77-token limit.\n\n{details}")
-            if overflowing:
-                for name in overflowing:
-                    document = document.with_body(name, counter.truncate(document.body(name)))
-                validate_caption(document, self.caption_policy, counter)
-                shortened = document.serialize(self.caption_policy)
+            for entry in entries:
+                document = self.caption_document_for_entry(entry)
+                if not (document.description.strip() and document.tags.strip()):
+                    raise ValueError(f"Fill both Description and Tags for {entry.image} before locking the selection.")
+                details = []
+                for name in ("description", "tags"):
+                    body = document.body(name)
+                    count = counter.count(body)
+                    if not count.valid:
+                        details.append(f"{name.title()} · CLIP-L {count.clip_l}/77 · CLIP-G {count.clip_g}/77")
+                        if approve_trim:
+                            document = document.with_body(name, counter.truncate(body))
+                if details:
+                    if approve_trim:
+                        validate_caption(document, self.caption_policy, counter)
+                        replacements[_safe_child(self.image_dir, entry.caption)] = document.serialize(self.caption_policy)
+                    else:
+                        warnings.append(f"{entry.image}: " + ", ".join(details))
+            if warnings:
+                summary = "\n".join(warnings[:5])
+                if len(warnings) > 5:
+                    summary += f"\n…and {len(warnings) - 5} more."
+                raise CaptionTrimRequired(f"{len(warnings)} selected image(s) exceed the 77-token limit.\n\n{summary}")
 
-        with ExitStack() as staging:
-            if shortened is not None:
-                # Publish shortened content only after the lock is durable.
-                # Even if the app stops between writes the original survives.
-                path = _safe_child(self.image_dir, entry.caption)
-                folder = staging.enter_context(tempfile.TemporaryDirectory(prefix=".lock-caption-", dir=self.root))
-                staged_caption = Path(folder) / path.name
-                _atomic_text(staged_caption, shortened)
-            entry.caption_locked = locked
+        with _stage_caption_texts(self.root, replacements) as publish:
+            for entry in entries:
+                entry.caption_locked = locked
+            saved = False
             try:
                 self.save()
+                saved = True
+                # Store the locks before replacing any approved overlong text.
+                publish()
             except BaseException:
-                entry.caption_locked = previous
-                raise
-            if shortened is not None:
-                try:
-                    os.replace(staged_caption, path)
-                except BaseException:
-                    entry.caption_locked = previous
+                for entry in entries:
+                    entry.caption_locked = not locked
+                if saved:
                     self.save()
-                    raise
+                raise
+        return len(entries)
+
+    def trim_captions(self, image_ids: Iterable[int]) -> int:
+        """Fit both sections of selected unlocked pairs while retaining review warnings."""
+        counter = self.caption_counter
+        if counter is None:
+            raise ValueError("Load both SDXL tokenizers before trimming captions.")
+
+        def trim(entry, current):
+            original = document = parse_caption(current, self.caption_policy)
+            for section in ("description", "tags"):
+                document = document.with_body(section, counter.truncate(document.body(section)))
+            updated = document.serialize(self.caption_policy) if document != original else current
+            return updated, entry.caption_incomplete_reason
+
+        return self._edit_captions(trim, tuple(image_ids))
 
     def save_caption(self, entry_id: int, text: str) -> None:
         if not isinstance(text, str) or "\0" in text:
@@ -862,45 +949,30 @@ class DatasetProject:
         updates = []
         for entry in entries:
             path = _safe_child(self.image_dir, entry.caption)
-            current = self.caption_text(entry.id)
+            current = self._entry_caption_text(entry)
             updated, reason = edit(entry, current)
-            updated = self._validated_caption_text(updated)
+            if updated != current:
+                updated = self._validated_caption_text(updated)
             if updated != current or reason != entry.caption_incomplete_reason:
                 updates.append((entry, path, updated if updated != current else None, reason))
         if not updates:
             return 0
 
-        stage = Path(tempfile.mkdtemp(prefix=".bulk-caption-", dir=self.root))
-        published = []
+        replacements = {path: updated for _, path, updated, _ in updates if updated is not None}
         previous_reasons = []
-        keep_stage = False
-        try:
-            for _, path, updated, _ in updates:
-                if updated is not None:
-                    _atomic_text(stage / f"new-{path.name}", updated)
-                    os.link(path, stage / path.name, follow_symlinks=False)
-            for entry, path, updated, reason in updates:
-                if updated is not None:
-                    os.replace(stage / f"new-{path.name}", path)
-                    published.append(path)
-                if reason != entry.caption_incomplete_reason:
-                    previous_reasons.append((entry, entry.caption_incomplete_reason))
-                    entry.caption_incomplete_reason = reason
-            if previous_reasons:
-                self.save()
-        except BaseException as exc:
-            for entry, reason in previous_reasons:
-                entry.caption_incomplete_reason = reason
+        with _stage_caption_texts(self.root, replacements) as publish:
+            publish()
             try:
-                for path in reversed(published):
-                    os.replace(stage / path.name, path)
-            except BaseException as rollback_exc:
-                keep_stage = True
-                raise RuntimeError(f"Caption update failed and recovery files remain in {stage}: {rollback_exc}") from exc
-            raise
-        finally:
-            if not keep_stage:
-                shutil.rmtree(stage)
+                for entry, _, _, reason in updates:
+                    if reason != entry.caption_incomplete_reason:
+                        previous_reasons.append((entry, entry.caption_incomplete_reason))
+                        entry.caption_incomplete_reason = reason
+                if previous_reasons:
+                    self.save()
+            except BaseException:
+                for entry, reason in previous_reasons:
+                    entry.caption_incomplete_reason = reason
+                raise
         return len(updates)
 
     def _set_caption_incomplete(self, entry: DatasetEntry, reason: str) -> None:

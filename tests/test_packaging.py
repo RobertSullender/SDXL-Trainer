@@ -209,9 +209,11 @@ def test_built_deb_normalizes_copied_private_directories(tmp_path, monkeypatch):
     (source / "__init__.py").write_text('__version__ = "0.1.1"\n')
     (source / "assets").mkdir(mode=0o700)
     (source / "assets/sdxl-trainer.svg").write_text("<svg/>")
+    (source / "wiki").mkdir()
+    (source / "wiki/01-start-here.md").write_text("# Start here")
     packaging = checkout / "packaging"
     packaging.mkdir()
-    for filename in ("launcher", "sdxl-trainer.desktop", "copyright", "postinst"):
+    for filename in ("launcher", "sdxl-trainer.desktop", "copyright", "postinst", "README.md"):
         shutil.copyfile(ROOT / "packaging" / filename, packaging / filename)
     (packaging / "licenses").mkdir(mode=0o700)
     (packaging / "licenses/fixture.txt").write_text("fixture license")
@@ -258,6 +260,15 @@ def test_built_deb_normalizes_copied_private_directories(tmp_path, monkeypatch):
             assert member.mode == (0o755 if name in executables else 0o644), name
     assert not stat.S_IMODE(source.stat().st_mode) & stat.S_IROTH
     assert stat.S_IMODE(runtime.stat().st_mode) == 0o700  # No chmod of input trees.
+    extracted = tmp_path / "unpacked"
+    subprocess.run(["dpkg-deb", "--extract", str(package), str(extracted)], check=True)
+    docs = extracted / "usr/share/doc/sdxl-trainer"
+    assert (docs / "packaging/README.md").read_bytes() == (packaging / "README.md").read_bytes()
+    assert (docs / "packaging/copyright").samefile(docs / "copyright")
+    assert (docs / "packaging/licenses/fixture.txt").samefile(docs / "licenses/fixture.txt")
+    assert (docs / "src/sdxl_trainer/wiki/01-start-here.md").samefile(
+        extracted / "opt/sdxl-trainer/src/sdxl_trainer/wiki/01-start-here.md"
+    )
 
 
 def test_package_cli_defaults_follow_literal_source_version(tmp_path, monkeypatch):

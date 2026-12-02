@@ -6,7 +6,7 @@
 
 Fully purging a project permanently deletes its contained runs, checkpoints, outputs, and launch records. Exported checkpoints or runs stored outside that project folder are not deleted; move any results you want to keep out of the project before purging.
 
-Click **Cancel task** during training to request a safe stop. The worker finishes the current optimizer update and saves a resumable checkpoint. This can take time during a slow full-model step. Let the worker finish before closing the application.
+Click **Cancel Task** during training to request a safe stop. The worker finishes the current optimizer update and saves a resumable checkpoint. This can take time during a slow full-model step. Let the worker finish before closing the application.
 
 Resume a stopped LoRA run to finish training and produce its two standalone adapters.
 
@@ -24,7 +24,7 @@ When you choose a run folder, **Checkpoint step** lists completed checkpoints fr
 
 The app loads the run's `training-config.json` into the Training form, including its method, model, dataset, and training controls. If **Run output** still points to the original run when you choose an older step in the dropdown, the app suggests a new folder so the original checkpoints stay intact. Switching back to the latest step restores the original run folder if you kept the suggestion, including after saving and reopening the project. If you choose your own output folder, it carries across step changes. A suggested folder is created when training starts.
 
-Review the settings, then click **Start training**. The usual checks apply, including the requirement for a new empty output when resuming from an older checkpoint. If you selected the older checkpoint folder directly, you can set **Run output** to a new empty folder yourself.
+Review the settings, then click **Start Training**. The usual checks apply, including the requirement for a new empty output when resuming from an older checkpoint. If you selected the older checkpoint folder directly, you can set **Run output** to a new empty folder yourself.
 
 If the saved training settings cannot be loaded, the app fills **Run output**, displays a message, and keeps the other training controls. For a checkpoint stored in a different folder layout, set **Run output** manually.
 

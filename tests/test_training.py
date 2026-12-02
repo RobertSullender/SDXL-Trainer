@@ -709,6 +709,7 @@ def test_portable_standard_lora_preserves_nondefault_alpha(tiny_sdxl_model, tmp_
 
 
 def test_resume_rejects_foreign_nonempty_output_without_writing(tmp_path):
+    pytest.importorskip("torch")
     from sdxl_trainer.training.worker import run
     output = tmp_path / "precious"
     (output / "working" / "optimizer").mkdir(parents=True)

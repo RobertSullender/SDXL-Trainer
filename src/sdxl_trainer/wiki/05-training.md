@@ -2,11 +2,11 @@
 
 ## Start with a short run
 
-Select a local Diffusers SDXL base and a finalized dataset. In **Training → Files → Choose project dataset…**, select a bucket to train it on its own or **Dataset-N / All aspect ratios** to train across that revision's buckets in one run. The all-aspect-ratios option reads the existing bucket subfolders directly. To browse manually, choose the revision folder, such as `finalized/Dataset-1`, or a single bucket folder containing `manifest.json`, such as `finalized/Dataset-1/Photo-Realistic:1024X1024`.
+Select a local Diffusers SDXL base and a finalized dataset. In **Training → Files → Choose Project Dataset**, select a bucket to train it on its own or **Dataset-N / All aspect ratios** to train across that revision's buckets in one run. The all-aspect-ratios option reads the existing bucket subfolders directly. To browse manually, choose the revision folder, such as `finalized/Dataset-1`, or a single bucket folder containing `manifest.json`, such as `finalized/Dataset-1/Mountain-Posters:1024X1024`.
 
-With a project open, a method without a saved run folder suggests the next available numbered folder under `runs/`. The suggestion skips folders already on disk or selected by the other method. You can select another output folder. Use **Check configuration** to verify files and see memory/disk estimates. Actual runtime and GPU checks happen when the worker starts.
+With a project open, a method without a saved run folder suggests the next available numbered folder under `runs/`. The suggestion skips folders already on disk or selected by the other method. You can select another output folder. Use **Check Configuration** to verify files and see memory/disk estimates. Actual runtime and GPU checks happen when the worker starts.
 
-Project-contained runs, checkpoints, and launch records are deleted if you choose **Fully purge project…**. Runs or exports you explicitly store outside the project are not included in that purge.
+Project-contained runs, checkpoints, and launch records are deleted if you choose **Fully Purge Project**. Runs or exports you explicitly store outside the project are not included in that purge.
 
 A small run confirms that the model, captions, memory settings, and output all work before a longer experiment. No setting can guarantee image quality. Keep original model weights and your finalized dataset so results can be compared.
 
@@ -14,7 +14,7 @@ The learning rate shown during warmup is the current rate, not necessarily the c
 
 ## Saving training settings
 
-Click **Save training settings** to store both methods' settings and the selected method in `training-settings.json` inside the open project's folder. Switching projects, closing the app, or starting training also saves the open project's training settings. Reopening the project restores its saved settings.
+Click **Save Training Settings** to store both methods' settings and the selected method in `training-settings.json` inside the open project's folder. Switching projects, closing the app, or starting training also saves the open project's training settings. Reopening the project restores its saved settings.
 
 Changing **Training method** remembers the current method's settings and restores the selected method's settings, including its run output folder and resume checkpoint. A method starts with its preset the first time it is selected. Both methods share the base model path, Diffusers file variant, dataset path, and training caption mode.
 
@@ -22,18 +22,18 @@ In **Training → Files → Saved runs**, choose a run from the open project by 
 
 When opening a project saved before 0.1.28, the previously selected method keeps the saved output folder. If the other method has a checkpoint saved under a standard `checkpoints/step-N` path, the app uses the run folder that contains it. Any explicitly saved output folder takes precedence.
 
-**Save training settings** is available with a project open. For a one-off run with an external dataset, fill out the Training form and start the run directly. Changes made with no project open are temporary. Use **Save recipe…** to export the current form as a JSON recipe for a single run. **Load recipe…** restores the method and settings in that recipe.
+**Save Training Settings** is available with a project open. For a one-off run with an external dataset, fill out the Training form and start the run directly. Changes made with no project open are temporary. Use **Save Recipe** to export the current form as a JSON recipe for a single run. **Load Recipe** restores the method and settings in that recipe.
 
 New projects start with built-in training defaults and the shared SDXL base model and Diffusers file variant set under **Models & runtime → Local runtime**. On upgrade to 0.1.24, the app brings previously saved training settings into the last-open project and uses its base model and file variant to seed the shared choices.
 
 ## Reset all training settings
 
-With a project open, click **Reset all training settings** beside **Save training settings**, then choose the preset you want to apply.
+With a project open, click **Reset All Training Settings** beside **Save Training Settings**, then choose the preset you want to apply.
 
 | Preset | UNet learning rate | Optimizer |
 | --- | --- | --- |
-| **LoRA defaults** | `1e-4` | **AdamW · device memory** with **Fused GPU AdamW** enabled |
-| **Full fine-tune defaults** | `1e-6` | **Paged AdamW · 8-bit moments (direct weights)** with CUDA binary override `130` |
+| **LoRA Defaults** | `1e-4` | **AdamW · device memory** with **Fused GPU AdamW** enabled |
+| **Full Fine-Tune Defaults** | `1e-6` | **Paged AdamW · 8-bit moments (direct weights)** with CUDA binary override `130` |
 
 The preset selects the chosen method and restores its step counts and other controls, including its fast performance settings. It keeps that method's output folder and the shared base model path, Diffusers file variant, and dataset path. It clears the chosen method's resume checkpoint selection and immediately saves to `training-settings.json`. Choose **Cancel** to leave the form as it is.
 
@@ -45,7 +45,7 @@ Before optimizer steps begin, the worker prepares frozen image and text caches o
 
 The cache RAM limits default to **4096 MiB for text** and **1024 MiB for VAE**, allocated only as entries are used. Validated local cache files remain available when an entry is not in RAM. Larger limits can reduce disk reads but compete with other application and system memory.
 
-**Fast training defaults** applies the performance selections for the current training method and shows the selected method and optimizer in the status line. It keeps the chosen paths, learning rates, duration, seed, and captioning settings. With a project open, it saves the updated training settings to that project. With no project open, it updates the current form for a one-off run.
+**Fast Training Defaults** applies the performance selections for the current training method and shows the selected method and optimizer in the status line. It keeps the chosen paths, learning rates, duration, seed, and captioning settings. With a project open, it saves the updated training settings to that project. With no project open, it updates the current form for a one-off run.
 
 The fast selections retain all existing controls. Re-enable trainable text encoders or VAE, select FP32 weights, use Disk AdamW, or enable CPU activation offload when appropriate. Paged AdamW cannot combine trainable CPU components or staged UNet/VAE offload; use Disk AdamW for those placements. All-component training is substantially heavier than the fast UNet-only defaults.
 

@@ -194,10 +194,13 @@ class _CropCanvas(_ImageCanvas):
 class _ReviewImage:
     source: CropSource
     box: tuple[int, int, int, int]
+    fit: str
+    background: str
     bucket: tuple[int, int] | None = None
     status: str = "Pending"
     error: str = ""
     key: str = ""
+    draft_name: str = ""
 
     @property
     def crop_size(self):
@@ -225,10 +228,14 @@ class CropReviewDialog(QDialog):
             self._images = [_ReviewImage(
                 CropSource(Path(row["source"]["path"]), row["source"]["width"], row["source"]["height"],
                            tuple(row["source"]["identity"])), tuple(row["box"]),
+                row.get("fit", self._fit) if save_callback is None else self._fit,
+                row.get("background", self._background) if save_callback is None else self._background,
                 None if row["bucket"] is None else tuple(row["bucket"]), row["status"], key=row["id"],
+                draft_name=row.get("draft_name", "") if save_callback is None else "",
             ) for row in session_state["rows"]]
         else:
-            self._images = [_ReviewImage(source, (0, 0, *source.size), key=uuid.uuid4().hex) for source in sources]
+            self._images = [_ReviewImage(source, (0, 0, *source.size), fit, background, key=uuid.uuid4().hex)
+                            for source in sources]
         self._items = []
         self._current: int | None = None
         self._source_image = None
@@ -260,7 +267,8 @@ class CropReviewDialog(QDialog):
         list_layout.setContentsMargins(0, 0, 0, 0)
         self.image_list = QTreeWidget()
         self.image_list.setObjectName("cropReviewImages")
-        self.image_list.setHeaderLabels(["Source images", "Review"])
+        draft_review = bool(self._images and self._images[0].draft_name)
+        self.image_list.setHeaderLabels(["Draft images" if draft_review else "Source images", "Review"])
         self.image_list.setUniformRowHeights(True)
         self.image_list.setItemsExpandable(False)
         self.image_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -271,9 +279,9 @@ class CropReviewDialog(QDialog):
         self.image_list.header().resizeSection(1, 92)
         self.image_list.setMinimumWidth(225)
         list_layout.addWidget(self.image_list, 1)
-        self.match_button = self._button("Select matching size", self._select_matching)
+        self.match_button = self._button("Select Matching Size", self._select_matching)
         self.match_button.setToolTip("Select pending images with the same source width and height as the current image.")
-        self.skip_selected_button = self._button("Skip selected", self._skip_selected)
+        self.skip_selected_button = self._button("Skip Selected", self._skip_selected)
         list_layout.addWidget(self.match_button)
         list_layout.addWidget(self.skip_selected_button)
         splitter.addWidget(left)
@@ -306,7 +314,7 @@ class CropReviewDialog(QDialog):
         controls.addLayout(previews, 1)
 
         display = QHBoxLayout()
-        self.enlarge_button = self._button("Enlarge crop…", self._enlarge_crop)
+        self.enlarge_button = self._button("Enlarge Crop", self._enlarge_crop)
         self.enlarge_button.setToolTip("Open a larger interactive crop editor. Esc returns to this review.")
         display.addWidget(self.enlarge_button)
         display.addWidget(QLabel("Zoom"))
@@ -323,7 +331,7 @@ class CropReviewDialog(QDialog):
         self.backdrop_slider.setValue(session_state.get("backdrop", 10) if session_state is not None else 10)
         self.backdrop_slider.setToolTip("Display-only gray backdrop. Does not change the image or training fill color.")
         display.addWidget(self.backdrop_slider, 1)
-        self.reset_backdrop_button = self._button("Reset backdrop", lambda: self.backdrop_slider.setValue(10))
+        self.reset_backdrop_button = self._button("Reset Backdrop", lambda: self.backdrop_slider.setValue(10))
         display.addWidget(self.reset_backdrop_button)
         self.backdrop_slider.valueChanged.connect(self._set_backdrop)
         self._set_backdrop(self.backdrop_slider.value())
@@ -343,7 +351,7 @@ class CropReviewDialog(QDialog):
             spin.setKeyboardTracking(False)
             geometry.addWidget(label)
             geometry.addWidget(spin)
-        self.reset_button = self._button("Reset crop", self._reset_crop)
+        self.reset_button = self._button("Reset Crop", self._reset_crop)
         geometry.addWidget(self.reset_button)
         geometry.addStretch()
         controls.addLayout(geometry)
@@ -359,7 +367,7 @@ class CropReviewDialog(QDialog):
         self.bucket_choice.setAccessibleName("Target bucket")
         bucket_row.addWidget(label)
         bucket_row.addWidget(self.bucket_choice)
-        self.reload_source_button = self._button("Reload source", self._reload_source)
+        self.reload_source_button = self._button("Reload Source", self._reload_source)
         self.reload_source_button.setToolTip("Re-read the original file, reset this crop, and return this image to Pending.")
         bucket_row.addWidget(self.reload_source_button)
         bucket_row.addStretch()
@@ -371,18 +379,18 @@ class CropReviewDialog(QDialog):
         controls.addWidget(self.detail)
 
         suggestions = QHBoxLayout()
-        self.suggest_button = self._button("Suggest watermark crops", self._suggest_crop)
+        self.suggest_button = self._button("Suggest Watermark Crops", self._suggest_crop)
         self.suggest_button.setObjectName("suggestWatermarkCrop")
-        self.cancel_suggestion_button = self._button("Cancel suggestions", self._cancel_suggestion)
+        self.cancel_suggestion_button = self._button("Cancel Suggestions", self._cancel_suggestion)
         self.cancel_suggestion_button.setEnabled(False)
         suggestions.addWidget(self.suggest_button)
         suggestions.addWidget(self.cancel_suggestion_button)
         suggestions.addStretch()
         controls.addLayout(suggestions)
-        self.auto_approve_suggestions = QCheckBox("Auto-approve suggestions")
+        self.auto_approve_suggestions = QCheckBox("Auto-Approve Suggestions")
         self.auto_approve_suggestions.setToolTip(
             "Approve valid suggestions automatically. Images requiring upscaling stay pending when upscaling is off. "
-            "Import still requires clicking Import approved images."
+            "Confirm the approved crops to apply them to the dataset."
         )
         controls.addWidget(self.auto_approve_suggestions)
         self._suggestion_hint = (
@@ -396,10 +404,10 @@ class CropReviewDialog(QDialog):
         controls.addWidget(self.suggestion_status)
 
         actions = QHBoxLayout()
-        self.approve_button = self._button("Approve image", self._approve_image)
-        self.approve_selected_button = self._button("Apply crop and approve selected", self._approve_selected)
+        self.approve_button = self._button("Approve Image", self._approve_image)
+        self.approve_selected_button = self._button("Apply Crop and Approve Selected", self._approve_selected)
         self.approve_selected_button.setToolTip("Select images of the same size, then adjust the displayed crop before applying it.")
-        self.skip_button = self._button("Skip image", self._skip_image)
+        self.skip_button = self._button("Skip Image", self._skip_image)
         for button in (self.approve_button, self.approve_selected_button, self.skip_button):
             actions.addWidget(button)
         controls.addLayout(actions)
@@ -412,13 +420,13 @@ class CropReviewDialog(QDialog):
         footer = QHBoxLayout()
         self.summary = QLabel()
         footer.addWidget(self.summary, 1)
-        self.save_button = self._button("Save progress", self._save_explicitly)
+        self.save_button = self._button("Save Progress", self._save_explicitly)
         self.save_button.setVisible(save_callback is not None)
         footer.addWidget(self.save_button)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         if save_callback is not None:
-            buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Save and close")
-        self.import_button = buttons.addButton("Import approved images", QDialogButtonBox.ButtonRole.AcceptRole)
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Save and Close")
+        self.import_button = buttons.addButton("Import Approved Images", QDialogButtonBox.ButtonRole.AcceptRole)
         self.import_button.setObjectName("primary")
         self.import_button.setAutoDefault(False)
         self.import_button.setDefault(False)
@@ -480,7 +488,7 @@ class CropReviewDialog(QDialog):
                 self._save_callback(state)
                 self._last_saved_state = state
         except Exception as exc:
-            self.save_status.setText(f"Could not save crop progress: {exc}. Keep this window open and retry Save progress.")
+            self.save_status.setText(f"Could not save crop progress: {exc}. Keep this window open and retry Save Progress.")
             if self._enlarged_save_status is not None:
                 self._enlarged_save_status.setText(self.save_status.text())
             return False
@@ -538,7 +546,7 @@ class CropReviewDialog(QDialog):
         dialog.setWindowTitle("Enlarged crop editor")
         dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
         layout = QVBoxLayout(dialog)
-        show_final = QCheckBox("Show final preview")
+        show_final = QCheckBox("Show Final Preview")
         show_final.setToolTip("Show the final training image beside the source crop.")
         layout.addWidget(show_final)
         self._enlarged_save_status = QLabel(self.save_status.text())
@@ -622,7 +630,7 @@ class CropReviewDialog(QDialog):
                     group.setFirstColumnSpanned(True)
                     group.setExpanded(True)
                     groups[size] = group
-                item = QTreeWidgetItem(groups[size], [row.source.path.name, row.status])
+                item = QTreeWidgetItem(groups[size], [row.draft_name or row.source.path.name, row.status])
                 item.setToolTip(0, str(row.source.path))
                 item.setData(0, Qt.ItemDataRole.UserRole, index)
                 self._items.append(item)
@@ -671,9 +679,8 @@ class CropReviewDialog(QDialog):
             self.suggestion_status.setText("Could not suggest a crop. " + " ".join(errors))
             return
         self._preview_timer.stop()
-        sources = tuple((index, self._images[index].source) for index in selected)
+        sources = tuple((index, self._images[index].source, self._images[index].background) for index in selected)
         config = replace(self._caption_config)
-        background = self._background
         self._suggestion_results = None
         self._suggestion_auto_approve = self.auto_approve_suggestions.isChecked()
         self._suggestion_error = ""
@@ -684,7 +691,7 @@ class CropReviewDialog(QDialog):
             try:
                 server.start(task.cancel)
                 results = []
-                for position, (index, source) in enumerate(sources, 1):
+                for position, (index, source, background) in enumerate(sources, 1):
                     if task.cancel.is_set():
                         raise CaptionCancelled("Crop suggestions cancelled.")
                     task.progress.emit(f"Suggesting crop {position:,}/{len(sources):,} · {source.path.name}")
@@ -762,7 +769,7 @@ class CropReviewDialog(QDialog):
                 for index, box in self._suggestion_results:
                     row = self._images[index]
                     row.box, row.error = box, ""
-                    upscale = crop_requires_upscaling(row.crop_size, self._fit, row.bucket)
+                    upscale = crop_requires_upscaling(row.crop_size, row.fit, row.bucket)
                     approved = self._suggestion_auto_approve and (self._allow_upscale or not upscale)
                     blocked += self._suggestion_auto_approve and not approved
                     self._set_status(index, "Approved" if approved else "Pending")
@@ -860,7 +867,7 @@ class CropReviewDialog(QDialog):
             return
         try:
             if self._source_image is None:
-                self._source_image = load_crop_preview(row.source, self._background)
+                self._source_image = load_crop_preview(row.source, row.background)
                 source_display = self._source_image
                 if max(row.source.size) > 2048:
                     scale = 2048 / max(row.source.size)
@@ -871,13 +878,13 @@ class CropReviewDialog(QDialog):
             automatic = nearest_bucket(*row.crop_size)
             self.bucket_choice.setItemText(0, f"Auto · {automatic[0]} × {automatic[1]}")
             rendered = crop_training_preview(
-                self._source_image, row.box, self._fit, self._background, bucket=row.bucket,
+                self._source_image, row.box, row.fit, row.background, bucket=row.bucket,
             )
             self.final_canvas.set_pixmap(_image_pixmap(rendered))
             row.error = ""
-            upscale = crop_requires_upscaling(row.crop_size, self._fit, row.bucket)
+            upscale = crop_requires_upscaling(row.crop_size, row.fit, row.bucket)
             self._preview_ready = self._allow_upscale or not upscale
-            fit = "Crop to fill" if self._fit == "crop" else "Pad to fit"
+            fit = "Crop to fill" if row.fit == "crop" else "Pad to fit"
             note = f"{row.crop_size[0]} × {row.crop_size[1]} crop → {rendered.width} × {rendered.height} · {fit}"
             if upscale:
                 note += "\nRequires upscaling." if self._allow_upscale else "\nUpscaling is off. Adjust the crop or bucket, or skip this image."
@@ -897,6 +904,7 @@ class CropReviewDialog(QDialog):
     def _batch_selection_valid(self, row, selected):
         return bool(selected) and all(
             self._images[index].source.size == row.source.size and not self._images[index].error
+            and (self._allow_upscale or not crop_requires_upscaling(row.crop_size, self._images[index].fit, row.bucket))
             for index in selected
         )
 

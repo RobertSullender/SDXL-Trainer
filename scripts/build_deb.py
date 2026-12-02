@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QT_VERSION = "6.10.2"
 TOKENIZERS_VERSION = "0.22.2"
 DEBIAN_DEPENDS = (
-    "python3 (>= 3.10), python3-pil, libenchant-2-2, hunspell-en-us, "
+    "python3 (>= 3.10), python3-pil, libpng16-16t64, libenchant-2-2, hunspell-en-us, "
     "libc6 (>= 2.35), libstdc++6, libgcc-s1, libgomp1, libgl1, libegl1, "
     "libglib2.0-0t64, libfontconfig1, libfreetype6, libdbus-1-3, "
     "libxkbcommon0, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, "
@@ -245,6 +245,13 @@ def build(llama_dir: Path, qt_site_packages: Path, output: Path, version: str | 
         if (ROOT / "docs/images").is_dir():
             shutil.copytree(ROOT / "docs/images", docs / "docs/images")
         shutil.copytree(ROOT / "packaging/licenses", docs / "licenses")
+        # Keep the README's repository-relative links usable in the installed copy.
+        _copy_file(ROOT / "packaging/README.md", docs / "packaging/README.md")
+        (docs / "packaging/copyright").symlink_to("../copyright")
+        (docs / "packaging/licenses").symlink_to("../licenses", target_is_directory=True)
+        wiki_link = docs / "src/sdxl_trainer/wiki"
+        wiki_link.parent.mkdir(parents=True)
+        wiki_link.symlink_to(os.path.relpath(app / "src/sdxl_trainer/wiki", wiki_link.parent), target_is_directory=True)
         shutil.copyfile(ROOT / "packaging/llama.lock.json", app / "llama.lock.json")
         installed_size = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file()) // 1024
         control = stage / "DEBIAN/control"

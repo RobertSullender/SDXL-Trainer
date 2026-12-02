@@ -2,29 +2,33 @@
 
 ## A caption is read-only or re-crop is disabled
 
-Select one image for **Re-crop Image** and clear **Lock Editing** if its captions are locked. Locking becomes available once both fields contain text. Typing and bulk edits also require exact CLIP counts. Select the local SDXL model and a compatible runtime if those counts are missing.
+Select at least one unlocked image for **Re-Crop Image(s)**. To include a locked image, first unlock its caption. Locking becomes available once both fields contain text. Typing and bulk edits also require exact CLIP counts. Select the local SDXL model and a compatible runtime if those counts are missing.
+
+## A caption edit could not be saved
+
+The editor keeps your text and image selection after a failed save. Check the error message, free space if the disk is full, and make sure your account can write to the project folder. Retry the image switch or close the window again after fixing the cause.
 
 ## Resume a crop review
 
-Open the same project and click **Resume crops…**. Crop review progress is stored in `crop-review.json` inside that project. Keep the original files at their saved locations; a missing or changed file needs another review. Use **Save progress** or **Save and close** before taking a break, and resolve any save error while the reviewer remains open.
+Open the same project and click **Resume Crops**. Crop review progress is stored in `crop-review.json` inside that project. Keep the original files at their saved locations; a missing or changed file needs another review. Use **Save Progress** or **Save and Close** before taking a break, and resolve any save error while the reviewer remains open.
 
-To reduce a long review list, approve a finished subset and choose **Import approved images**. Pending images can stay in the review for later. Imported items leave the remaining list and are tracked to avoid duplicate import after interruption.
+To reduce a long review list, approve a finished subset and choose **Import Approved Images**. Pending images can stay in the review for later. Imported items leave the remaining list and are tracked to avoid duplicate import after interruption.
 
 ## A crop needs correction
 
-Use **Enlarge crop…** while reviewing for a larger interactive view. Use **Zoom → Source pixels** for original-pixel detail, or choose 150%, 200%, or 400% and pan with the scrollbars. Adjust **Display backdrop** to contrast the image edges, and use **Reset backdrop** to return to the default dark gray. Zoom and backdrop changes do not change image pixels or padding color.
+Use **Enlarge Crop** while reviewing for a larger interactive view. Use **Zoom → Source pixels** for original-pixel detail, or choose 150%, 200%, or 400% and pan with the scrollbars. Adjust **Display backdrop** to contrast the image edges, and use **Reset Backdrop** to return to the default dark gray. Zoom and backdrop changes do not change image pixels or padding color.
 
-Use **Re-crop Image** in the upper-right corner of the image preview to correct the pixels. The numbered draft caption keeps your Description and Tags, even if the source TXT has changed. Review the wording against the new crop.
+Select one or more images and click **Re-Crop Image(s)** in the upper-right corner of the preview. Review the unlocked images and confirm the approved crops. The numbered draft caption keeps your Description and Tags, even if the source TXT has changed. Review the wording against the new crop.
 
-If a review source changed or could not load, resolve its file problem and use **Reload source**. Only that image's crop and bucket reset, and it becomes pending for another approval. When re-cropping a draft image, a missing original can be located through the file browser; opening a changed recorded original requires confirmation.
+If a review source changed or could not load, resolve its file problem and use **Reload Source**. Only that image's crop and bucket reset, and it becomes pending for another approval. When re-cropping a draft image, a missing original can be located through the file browser; opening a changed recorded original requires confirmation.
 
 ## An imported image has blank caption fields
 
-Check the filename and headings. For `photo.png`, use a UTF-8 file named `photo.txt` in the same folder. Put `**Description**` and `**Tags**` on separate lines, each once, including both pairs of asterisks. Put each section's text below its heading. A missing or unrecognized TXT imports as two blank fields. Images also start blank if you imported with no SDXL model selected. To fill an existing draft, select a model and paste the original wording into each field or use **Fill empty sections**. Re-cropping keeps the current draft caption.
+Check the filename and headings. For `photo.png`, use a UTF-8 file named `photo.txt` in the same folder. Put `**Description**` and `**Tags**` on separate lines, each once, including both pairs of asterisks. Put each section's text below its heading. A missing or unrecognized TXT imports as two blank fields. Images also start blank if you imported with no SDXL model selected. To fill an existing draft, select a model and paste the original wording into each field or use **Fill Empty Sections**. Re-cropping keeps the current draft caption.
 
 ## Token counts are unavailable
 
-Select the Diffusers base-model folder in **Training → Files**, then inspect the chosen training Python in **Models & runtime**. The supported runtime needs Transformers 5 and tokenizers 0.22.2, and the model folder must contain both `tokenizer` and `tokenizer_2`. The caption editor opens for typing when both are ready. If loading fails during a paired import, correct the model or runtime and retry the files or folder. For a saved crop review, use **Resume crops…** and **Import approved images**.
+Select the Diffusers base-model folder in **Training → Files**, then inspect the chosen training Python in **Models & runtime**. The supported runtime needs Transformers 5 and tokenizers 0.22.2, and the model folder must contain both `tokenizer` and `tokenizer_2`. The caption editor opens for typing when both are ready. If loading fails during a paired import, correct the model or runtime and retry the files or folder. For a saved crop review, use **Resume Crops** and **Import Approved Images**.
 
 ## Caption model fails to load
 
@@ -42,7 +46,7 @@ Install the English Hunspell dictionary and Enchant2 system library. The Debian 
 
 ## A dataset fails verification
 
-Under **Training → Files → Choose project dataset…**, select a single bucket or **Dataset-N / All aspect ratios**. For a manually selected single bucket, check for `manifest.json` in the bucket folder, such as `finalized/Dataset-1/Photo-Realistic:1024X1024`. For all aspect ratios, select the revision folder and check that its bucket subfolders each contain their own `manifest.json`.
+Under **Training → Files → Choose Project Dataset**, select a single bucket or **Dataset-N / All aspect ratios**. For a manually selected single bucket, check for `manifest.json` in the bucket folder, such as `finalized/Dataset-1/Mountain-Posters:1024X1024`. For all aspect ratios, select the revision folder and check that its bucket subfolders each contain their own `manifest.json`.
 
 If a file fails its hash check, make corrections in the working project and finalize again. A changed tokenizer also requires finalizing with the intended model. To resume a run, select the same revision and the same scope it originally used, either one bucket or all aspect ratios.
 
@@ -52,13 +56,13 @@ The purge removes the complete project folder, including its datasets, runs and 
 
 ## CUDA is unavailable
 
-Run **Inspect runtime**. A working driver, a compatible Python version, and a CUDA-enabled torch wheel supporting Blackwell are all required. System CUDA toolkit installation alone does not make a CPU-only torch wheel use CUDA.
+Run **Inspect Runtime**. A working driver, a compatible Python version, and a CUDA-enabled torch wheel supporting Blackwell are all required. System CUDA toolkit installation alone does not make a CPU-only torch wheel use CUDA.
 
 ## A bitsandbytes CUDA warning appears
 
 Fast full-training defaults use paged 8-bit AdamW and require bitsandbytes. Fast LoRA's ordinary AdamW, and the retained Disk AdamW path, do not require that optimizer integration. An optional library in the Python runtime may still print a warning about an unavailable bitsandbytes CUDA binary when another optimizer is selected. Check the rest of the worker log and actual training progress; a warning alone does not mean that optimizer failed.
 
-**Paged AdamW · 8-bit moments (direct weights)** requires a working bitsandbytes CUDA binary. This integration currently accepts version 0.49.2. The installed package on this machine lacks a CUDA 13.2 binary, so fast defaults select `130` for **8-bit CUDA binary override**; the installed CUDA 13.0 binary passed a native probe and short training test here. The override is experimental and may not work elsewhere. Run **Check configuration** with the remaining settings valid; runtime/native checks run when the worker starts. Do not assume an import or a warning alone proves the optimizer can run. For requirements and remedies, see the [bitsandbytes installation guide](https://huggingface.co/docs/bitsandbytes/installation) and [troubleshooting guide](https://huggingface.co/docs/bitsandbytes/errors). The app does not silently replace the local runtime. Use Disk AdamW if no compatible runtime is available.
+**Paged AdamW · 8-bit moments (direct weights)** requires a working bitsandbytes CUDA binary. This integration currently accepts version 0.49.2. The installed package on this machine lacks a CUDA 13.2 binary, so fast defaults select `130` for **8-bit CUDA binary override**; the installed CUDA 13.0 binary passed a native probe and short training test here. The override is experimental and may not work elsewhere. Run **Check Configuration** with the remaining settings valid; runtime/native checks run when the worker starts. Do not assume an import or a warning alone proves the optimizer can run. For requirements and remedies, see the [bitsandbytes installation guide](https://huggingface.co/docs/bitsandbytes/installation) and [troubleshooting guide](https://huggingface.co/docs/bitsandbytes/errors). The app does not silently replace the local runtime. Use Disk AdamW if no compatible runtime is available.
 
 ## Training spends time preparing caches
 
@@ -70,7 +74,7 @@ Subsequent steps use validated local cache files and bounded RAM entries. If dis
 
 Version 0.1.9 applies fast performance selections once to saved application settings. It freezes both text encoders and VAE, selects BF16 weights/forward with an FP32 VAE, and selects the fast optimizer for LoRA or full training. All other component, optimizer, precision, and offload choices remain available. Caption prompts, caption-model settings, image files, caption files, model paths, learning rates, duration, and seed are preserved.
 
-Later manual changes are kept. Use **Fast training defaults** to reapply the performance selections deliberately. Review the learning rate when changing between LoRA and full training: this action preserves existing rates rather than choosing a new experiment. Load the original recipe when resuming an older run; applying new numerical settings to an existing checkpoint is rejected.
+Later manual changes are kept. Use **Fast Training Defaults** to reapply the performance selections deliberately. Review the learning rate when changing between LoRA and full training: this action preserves existing rates rather than choosing a new experiment. Load the original recipe when resuming an older run; applying new numerical settings to an existing checkpoint is rejected.
 
 ## Training fails or runs out of memory
 

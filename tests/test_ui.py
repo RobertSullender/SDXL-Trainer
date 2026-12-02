@@ -255,7 +255,7 @@ def test_tiled_dataset_keeps_preview_editors_and_actions_reachable(window, qt_ap
     assert remove.right() == recrop.right() and remove.bottom() < recrop.top()
     assert preview.right() - remove.right() < remove.height()
     assert remove.top() - preview.top() < remove.height()
-    finalize = next(b for b in tools.parent().findChildren(QPushButton) if b.text().startswith("Finalize dataset"))
+    finalize = next(b for b in tools.parent().findChildren(QPushButton) if b.text() == "Finalize Dataset")
     area.ensureWidgetVisible(finalize, 1, 1)
     qt_app.processEvents()
     assert area.viewport().rect().contains(finalize.mapTo(area.viewport(), finalize.rect().center()))
@@ -574,7 +574,7 @@ def test_dataset_preview_opens_current_image_at_actual_size_and_closes(window, q
         assert not fitted.isEmpty()
         assert fitted.width() <= viewport.width() and fitted.height() <= viewport.height()
         actual_size = next(box for box in viewer.findChildren(QCheckBox)
-                           if box.text() == "Actual size (100%)")
+                           if box.text() == "Actual Size (100%)")
         assert not actual_size.isChecked()
         QTest.keyClick(actual_size, Qt.Key.Key_Space)
         qt_app.processEvents()
@@ -813,7 +813,7 @@ def test_reset_all_caption_settings_keeps_paths_and_saves_project_defaults(windo
 
 
 def _refine_reset_buttons(window):
-    labels = ("Reset refine system prompt", "Reset refine user prompt", "Reset both refine prompts")
+    labels = ("Reset Refine System Prompt", "Reset Refine User Prompt", "Reset Both Refine Prompts")
     return tuple(next(button for button in window.findChildren(QPushButton) if button.text() == label)
                  for label in labels)
 
@@ -918,6 +918,38 @@ def test_refine_prompt_editor_autosaves_only_the_current_project(window, qt_app,
     assert not window.test_errors
 
 
+def test_close_keeps_project_prompt_edits_after_write_failure(window, tmp_path):
+    project = DatasetProject.create(tmp_path / "close-retry")
+    window.set_project(project)
+    path = project.root / "caption-prompts.json"
+    saved = path.with_suffix(".backup")
+    path.rename(saved)
+    path.symlink_to(saved)
+    editor = window.caption_form.controls["user_prompt"]
+    editor.setPlainText("Keep my unsaved draft.")
+    assert not window.close()
+    assert window.isVisible() and window.project is project
+    assert "Could not save this project's caption settings" in window.test_errors[-1]
+    assert json.loads(saved.read_text())["user_prompt"] != editor.toPlainText()
+
+    path.unlink()
+    saved.rename(path)
+    assert window.close()
+    assert json.loads(path.read_text())["user_prompt"] == "Keep my unsaved draft."
+
+
+def test_close_retries_application_settings_without_an_open_project(window, monkeypatch):
+    assert window.project is None
+    def fail(*args):
+        raise OSError("Disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop, "atomic_json", fail)
+        assert not window.close()
+        assert window.isVisible() and window.test_errors == ["Could not save application settings: Disk full"]
+    assert window.close()
+
+
 def test_legacy_caption_settings_read_without_changes_and_use_separate_refine_defaults(window, tmp_path):
     from sdxl_trainer.project_prompts import load_project_caption_settings
     project = DatasetProject.create(tmp_path / "legacy-refine-defaults")
@@ -963,7 +995,7 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
     assert save.isEnabled()
     current = window.caption_form.values()
     assert {name: current[name] for name in shared_paths} == shared_paths
-    assert "trim_generated_captions" not in current
+    assert current["trim_generated_captions"] is True
     project_file = first / "caption-prompts.json"
     original_project_settings = project_file.read_bytes()
     machine_paths = {
@@ -973,6 +1005,7 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
     }
     window.caption_form.set_values({
         **machine_paths,
+        "trim_generated_captions": False,
         "temperature": 0.61,
         "max_tokens": 640,
         "system_prompt": "Describe the first project's style.",
@@ -995,7 +1028,7 @@ def test_caption_settings_round_trip_between_projects(window, qt_app, monkeypatc
     window.new_project()
     second = window.project.root
     current = window.caption_form.values()
-    assert "trim_generated_captions" not in current
+    assert current["trim_generated_captions"] is True
     assert current["temperature"] == desktop.CaptionConfig().temperature
     assert current["max_tokens"] == desktop.CaptionConfig().max_tokens
     assert current["system_prompt"] == desktop.default_prompts("description")["system_prompt"]
@@ -1059,7 +1092,7 @@ def test_legacy_caption_settings_migrate_only_to_last_project(qt_app, tmp_path, 
         assert instance.project.root == first.root
         current = instance.caption_form.values()
         assert {key: current[key] for key in prompts} == prompts
-        assert "trim_generated_captions" not in current
+        assert current["trim_generated_captions"] is False
         assert current["temperature"] == legacy["temperature"]
         assert {name: current[name] for name in legacy_paths} == legacy_paths
         assert {name: field.value() for name, field in instance.shared_caption_paths.items()} == legacy_paths
@@ -1067,13 +1100,13 @@ def test_legacy_caption_settings_migrate_only_to_last_project(qt_app, tmp_path, 
         current = instance.caption_form.values()
         assert current["system_prompt"] == desktop.default_prompts("description")["system_prompt"]
         assert current["user_prompt"] == desktop.default_prompts("description")["user_prompt"]
-        assert "trim_generated_captions" not in current
+        assert current["trim_generated_captions"] is False
         assert current["temperature"] == desktop.CaptionConfig().temperature
         assert {name: current[name] for name in legacy_paths} == legacy_paths
         instance.set_project(first)
         current = instance.caption_form.values()
         assert {key: current[key] for key in prompts} == prompts
-        assert "trim_generated_captions" not in current
+        assert current["trim_generated_captions"] is False
         assert current["temperature"] == legacy["temperature"]
         settings = desktop.load_settings()
         assert "caption" not in settings
@@ -1622,8 +1655,8 @@ def test_training_settings_round_trip_between_projects(window, qt_app, tmp_path,
 
 
 @pytest.mark.parametrize(("choice", "mode", "rate"), [
-    ("LoRA defaults", "lora", 1e-4),
-    ("Full fine-tune defaults", "full", 1e-6),
+    ("LoRA Defaults", "lora", 1e-4),
+    ("Full Fine-Tune Defaults", "full", 1e-6),
     ("Cancel", None, None),
 ])
 def test_reset_all_training_settings_keeps_paths_and_saves_project_defaults(
@@ -1684,7 +1717,7 @@ def test_reset_all_training_settings_keeps_paths_and_saves_project_defaults(
 
     def choose_defaults(dialog):
         buttons = {button.text(): button for button in dialog.buttons()}
-        assert set(buttons) == {"LoRA defaults", "Full fine-tune defaults", "Cancel"}
+        assert set(buttons) == {"LoRA Defaults", "Full Fine-Tune Defaults", "Cancel"}
         buttons[choice].click()
         return dialog.result()
 

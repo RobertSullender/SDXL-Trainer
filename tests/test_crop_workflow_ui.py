@@ -4,17 +4,18 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import sys
+from threading import Event
 
 from PIL import Image
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from test_ui import attach_ui_counter, qt_app, ui_token_counter, wait_until
 from sdxl_trainer import app as desktop
 from sdxl_trainer.captioning import CaptionConfig
 from sdxl_trainer.crop_sessions import create_session, load_session, save_session, source_from_dict
-from sdxl_trainer.dataset import ApprovedCrop, DatasetProject
+from sdxl_trainer.dataset import ApprovedCrop, BUCKETS, DatasetProject
 
 
 @pytest.fixture
@@ -221,7 +222,7 @@ def test_legacy_project_recrop_uses_full_original_and_ignores_removed_tor_prefer
     assert not any(name.startswith("web_lookup") for name in ui.caption_form.controls)
     assert not hasattr(ui, "web_lookup") and not hasattr(ui, "lookup_sources_button") and not hasattr(ui, "check_tor_button")
     assert ui.caption_form.values()["temperature"] == 0.61
-    assert "trim_generated_captions" not in ui.caption_form.values()
+    assert ui.caption_form.values()["trim_generated_captions"] is True
     opened = []
     class Review(DialogBase):
         def exec(self):
@@ -232,3 +233,168 @@ def test_legacy_project_recrop_uses_full_original_and_ignores_removed_tor_prefer
     assert opened[0]["rows"][0]["box"] == [0, 0, 1200, 800]
     assert project.caption_body(1, "description") == caption_before
     assert not ui.test_errors
+
+
+def test_batch_recrop_reviews_selected_unlocked_drafts_and_preserves_selection(ui, qt_app, tmp_path, monkeypatch):
+    project, sources, originals = sources_and_project(tmp_path, 5)
+    # Import one original twice with different fit settings. Approvals must
+    # follow numbered draft entries, even when the original paths are identical.
+    project.import_images([sources[0].path], fit="pad", background="#123456")
+    project.import_images([source.path for source in sources], fit="crop", background="#abcdef")
+    project.set_caption_locked(3, True)
+    ui.set_project(project)
+    ui.allow_upscale.setChecked(True)
+    for row in (1, 2, 3, 4):
+        ui.images.item(row).setSelected(True)
+    ui.caption.setPlainText("My current draft wording")
+    assert ui.save_caption()
+    assert ui.recrop_button.isEnabled() and ui.recrop_button.text() == "Re-Crop Image(s)"
+    assert ui.remove_images_button.text() == "Remove Image(s)"
+    before = snapshot(project)
+    def review(dialog):
+        assert [item.text(0) for item in dialog._items] == ["Img-1.png", "Img-2.png", "Img-4.png", "Img-5.png"]
+        assert dialog.image_list.headerItem().text(0) == "Draft images"
+        for index, (coords, expected_pixel, expected_fit) in enumerate([
+            ((0, 0, 1100, 700), "#123456", "Pad to fit"),
+            ((400, 100, 1100, 800), "#324678", "Crop to fill"),
+        ]):
+            dialog.image_list.setCurrentItem(dialog._items[index])
+            dialog._set_box(coords)
+            dialog.bucket_choice.setCurrentIndex(1 + BUCKETS.index((1024, 1024)))
+            dialog._refresh_preview()
+            assert expected_fit in dialog.detail.text()
+            assert dialog.final_canvas.pixmap.toImage().pixelColor(0, 0).name() == expected_pixel
+            dialog.approve_button.click()
+        dialog.image_list.setCurrentItem(dialog._items[2])
+        dialog.skip_button.click()
+        assert [r["status"] for r in dialog.session_state["rows"]] == ["Approved", "Approved", "Skipped", "Pending"]
+        assert dialog.import_button.isEnabled()
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(desktop.CropReviewDialog, "exec", review)
+    confirmations = []
+    def confirm(parent, title, message, buttons, default):
+        confirmations.append(message)
+        assert "2 draft images" in message and default == QMessageBox.StandardButton.Cancel
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    ui.recrop_button.click()
+    wait_until(qt_app, lambda: ui.task is None)
+    assert len(confirmations) == 1 and not ui.test_errors
+    assert ui.entry_id == 1 and len(ui.images.selectedItems()) == 5
+    assert project.entries[0].source_crop_box == [0, 0, 1100, 700]
+    assert project.entries[1].source_crop_box == [400, 100, 1100, 800]
+    for index, expected in [(1, (18, 52, 86)), (2, (50, 70, 120))]:
+        with Image.open(project.image_path(index)) as result:
+            assert result.size == (1024, 1024) and result.getpixel((0, 0)) == expected
+    for filename, data in before.items():
+        if filename.name not in {"project.json", "Img-1.png", "Img-2.png"}:
+            assert (project.root / filename).read_bytes() == data
+    assert project.entries[2].caption_locked and all(entry.source_crop_box is None for entry in project.entries[2:])
+    assert all(path.read_bytes() == data for path, data in originals.items())
+    assert DatasetProject.open(project.root).entries == project.entries
+
+
+def test_cancel_locating_later_missing_original_aborts_batch(ui, qt_app, tmp_path, monkeypatch):
+    project, sources, _ = sources_and_project(tmp_path)
+    project.import_images([source.path for source in sources])
+    ui.set_project(project)
+    ui.images.item(1).setSelected(True)
+    before = snapshot(project)
+    sources[1].path.unlink()
+    def locate(parent, title, *args, **kwargs):
+        assert "Img-2.png" in title
+        return "", ""
+    monkeypatch.setattr(desktop.file_dialogs, "get_open_file_name", locate)
+    monkeypatch.setattr(desktop, "CropReviewDialog", lambda *args, **kwargs: pytest.fail("review opened after cancellation"))
+    ui.recrop_button.click()
+    wait_until(qt_app, lambda: ui.task is None)
+    assert not ui.test_errors and snapshot(project) == before
+
+
+def test_batch_recrop_scan_is_responsive_and_cancellable(ui, qt_app, tmp_path, monkeypatch):
+    project, sources, _ = sources_and_project(tmp_path, 3)
+    project.import_images([source.path for source in sources])
+    ui.set_project(project)
+    ui.images.selectAll()
+    before = snapshot(project)
+    entered, release = Event(), Event()
+    inspected = []
+    scan = project.scan_crop_sources
+    def slow_scan(paths):
+        inspected.append(tuple(paths))
+        assert QThread.currentThread() != qt_app.thread()
+        entered.set()
+        if not release.wait(3):
+            raise TimeoutError("Qt event loop did not continue while originals were scanned")
+        return scan(paths)
+    monkeypatch.setattr(project, "scan_crop_sources", slow_scan)
+    monkeypatch.setattr(desktop, "CropReviewDialog", lambda *a, **kw: pytest.fail("Canceled scan opened a review"))
+    timer = QTimer()
+    ticks = []
+    timer.timeout.connect(lambda: ticks.append(1))
+    try:
+        ui.recrop_button.click()
+        assert ui.task is not None
+        wait_until(qt_app, entered.is_set)
+        timer.start(5)
+        wait_until(qt_app, lambda: len(ticks) >= 3 and "1 / 3" in ui.status.text())
+        assert ui.cancel_button.isEnabled()
+        ui.cancel_button.click()
+    finally:
+        timer.stop()
+        release.set()
+    wait_until(qt_app, lambda: ui.task is None)
+    assert len(inspected) == 1 and "canceled" in ui.status.text()
+    assert snapshot(project) == before and not ui.test_errors
+
+
+def test_batch_recrop_relocates_and_checks_changed_sources_on_main_thread(ui, qt_app, tmp_path, monkeypatch):
+    project, sources, _ = sources_and_project(tmp_path, 3)
+    project.import_approved_crops([ApprovedCrop(source, (100, 0, 1000, 700)) for source in sources])
+    ui.set_project(project)
+    ui.images.selectAll()
+    before = snapshot(project)
+    Image.new("RGB", (1199, 801), "red").save(sources[0].path)
+    moved = sources[1].path.rename(tmp_path / "relocated.png")
+    scan = project.scan_crop_sources
+    inspected = []
+    def record_scan(paths):
+        assert QThread.currentThread() != qt_app.thread()
+        inspected.extend(paths)
+        return scan(paths)
+    monkeypatch.setattr(project, "scan_crop_sources", record_scan)
+    def locate(parent, title, *a, **kw):
+        assert QThread.currentThread() == qt_app.thread() and "Img-2.png" in title
+        return str(moved), ""
+    monkeypatch.setattr(desktop.file_dialogs, "get_open_file_name", locate)
+    def confirm(parent, title, message, *a):
+        assert QThread.currentThread() == qt_app.thread() and "Img-1.png" in message
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    reviewed = []
+    class Review(DialogBase):
+        def exec(self):
+            assert QThread.currentThread() == qt_app.thread()
+            reviewed.extend(self.session_state["rows"])
+            return QDialog.DialogCode.Rejected
+    monkeypatch.setattr(desktop, "CropReviewDialog", Review)
+    ui.recrop_button.click()
+    wait_until(qt_app, lambda: reviewed and ui.task is None)
+    assert [r["box"] for r in reviewed] == [[0, 0, 1199, 801], [0, 0, 1200, 800], [100, 0, 1000, 700]]
+    assert inspected == [sources[0].path, sources[2].path, moved]
+    assert reviewed[1]["source"]["path"] == str(moved)
+    assert snapshot(project) == before and not ui.test_errors
+
+
+def test_batch_recrop_scan_failure_closes_worker_before_editing(ui, qt_app, tmp_path, monkeypatch):
+    project, sources, _ = sources_and_project(tmp_path, 2)
+    project.import_images([source.path for source in sources])
+    ui.set_project(project)
+    ui.images.selectAll()
+    before = snapshot(project)
+    sources[1].path.write_bytes(b"Unreadable original image")
+    monkeypatch.setattr(desktop, "CropReviewDialog", lambda *a, **kw: pytest.fail("Invalid image opened a review"))
+    ui.recrop_button.click()
+    wait_until(qt_app, lambda: ui.task is None)
+    assert len(ui.test_errors) == 1 and sources[1].path.name in ui.test_errors[0]
+    assert snapshot(project) == before

@@ -1,6 +1,32 @@
 # Validation record
 
-The application is a development build. These checks establish implementation behavior, not real-model image quality or a 16 GB VRAM guarantee.
+The versioned entries below record what was tested in each release. The current workflows and controls are documented in the [offline wiki](src/sdxl_trainer/wiki/01-start-here.md).
+
+## 0.1.63 desktop and release checks
+
+On Ubuntu 26.04.1, 887 tests passed with 6 skipped using the local ML runtime and RTX 5080. In the desktop-only environment, 669 passed with 96 skipped. A separate 109-test run covered the final PNG decoder, dataset preparation and crop workflows on the system Pillow installation.
+
+Local Qwen3.5-9B generated a Description and Tags for a synthetic image, then refined each section. The two SDXL encoders agreed on all four lengths. The generated sections used 36 and 19 tokens, and the refined sections used 22 and 10. These requests check the model integration and output format on one image.
+
+Qt checks exercised failed caption and settings saves, switching images with the mouse and keyboard, closing and retrying, and reading pending edits in Study Dataset. PNG fixtures checked transparent color keys, 16-bit grayscale values and agreement between crop previews and written RGB pixels. The README screenshot uses a disposable project with four synthetic mountain illustrations.
+
+A separate training worker on the RTX 5080 used a small synthetic model and two 1024 × 1024 images. It selected CUDA binary 130 for paged AdamW, completed two optimizer steps, saved the step-2 checkpoint and exported the Diffusers model.
+
+## 0.1.61 Study Dataset
+
+An offscreen Qt check opened a synthetic draft with 2,300 numbered PNG/TXT pairs. It contained 575 distinct prepared PNGs across three resolutions, a blank Tags section, one unreadable caption and intentional repeats. At micro-batch 4, the report counted 576 micro-batches per full pass. Searching for “WaRM   lighting” in Both mode found 2,300 Description occurrences and 2,299 tag occurrences across 2,299 entries representing 575 distinct images.
+
+The same session exercised bucket filtering, thumbnail scrolling, highlighted matches, all four caption modes, expected-copy filters and **Show in Dataset**. A target of four exposed the group of three and the group of five. The report also identified the two caption issues. Closing during the initial scan and pressing Esc during a frequency scan stopped the outstanding work. All 4,601 project files retained their hashes and modification times.
+
+On this local fixture, reading the draft and displaying its issues took about 0.12 seconds. Displaying 1,107 terms and the matches for the most frequent term took about 0.32 seconds across all buckets. These are measurements for an in-memory filesystem and an offscreen window.
+
+## 0.1.58 Dataset shortcuts and multi-image editing
+
+The desktop workflow was exercised in a disposable three-image project with both real SDXL Base tokenizers. Ctrl+T shortened the selected captions. Ctrl+L and Ctrl+U changed the lock state of exactly two images. Alt+D and Alt+T focused the matching editor. Switching sections restored each pending Manual bulk input. Tab completion before “, 1 woman. Another sentence.” preserved the entire neighboring text. The resulting bucket passed export verification.
+
+The crop reviewer applied two different approved crops in the same operation. Both PNGs changed, the third stayed intact, and every source image and paired TXT retained its original hash. Native tests also covered repeated imports of one source, partial approval, missing and changed originals, cancellation during a background scan and rollback after a failed write.
+
+Generation tests supplied a deterministic overlong answer and exercised the project checkbox both on and off. Both SDXL tokenizers checked each generated Description and Tags body. Gen-Append tests covered empty fields, partially filled fields and existing text already above 77 tokens. These checks exercise the desktop’s edit and save paths independently of Qwen sampling.
 
 ## 0.1.57 caption editing, suggestions and locking
 
@@ -80,7 +106,7 @@ The native workflow was also exercised with landscape and portrait image/TXT pai
 
 Session tests cover atomic saves, changed originals, invalid state, forbidden upscaling, and recovery when the draft import commits before its progress save. Stable import markers prevent a resumed session from creating duplicates. Re-crop tests cover rollback of PNG, caption, manifest and in-memory state after failures. Old projects load with optional crop metadata absent, and removed Tor preferences are ignored. The experimental Tor lookup UI, transport, model tools and source-record writer have been removed; existing private project files are preserved.
 
-## 0.1.48 experimental Tor reference lookup
+## 0.1.48 experimental Tor reference lookup (retired in 0.1.49)
 
 On 2026-11-19, Tor Browser's SOCKS5 listener on 127.0.0.1:9150 passed the Tor Project's HTTPS exit check. The application transport verified Tor, used remote DNS and verified TLS, searched Wikipedia's reference API, and read the Virabhadrasana and Trikonasana articles. Lookup remains off for new projects and after resetting caption settings.
 
@@ -138,7 +164,7 @@ The user's editable project was renamed from `Modeling` to `Photo-Realistic` in 
 ## Automated coverage
 
 - Pixel preparation, original preservation, metadata stripping, ICC/EXIF behavior, crop/pad bucketing, stable naming, failed-import rollback, export safety, and tamper detection.
-- Exact dual-tokenizer counts with special tokens and no truncation; native-sized CLIP windows retain long caption content with gradient and padding tests.
+- Exact dual-tokenizer counts include the start and end markers. Drafts can hold long text. Finalization requires both the Description and Tags to fit 77 tokens each on both tokenizers. Both mode encodes the two sections in separate native CLIP windows.
 - BF16 and FP16 weight loading, dynamic FP16 loss scaling and retry, fp32 optimizer masters, checkpoint resume and component updates, including staged all-component tiny CUDA runs.
 - Draft image removal preserves source images and sealed snapshots; per-project caption prompts persist independently and can be reset.
 - Managed authenticated loopback caption protocol with exact image bytes, generation settings, cancellation, automatic continuation, and explicit partial-output warnings. Synthetic-server tests cover boundary preservation; the local Qwen vision model is also exercised separately.
@@ -201,14 +227,14 @@ A 20-image local test set was cropped to SDXL buckets, captioned with the local 
 
 These are brief hardware smoke tests, not image-quality, reconstruction, long-run stability, or universal memory-fit validation. Other resolutions, datasets, batch/accumulation settings, software versions, and concurrent applications may behave differently. CPU/GPU arithmetic and random streams may differ across placements. VAE adaptation remains experimental.
 
-## Still requires target-machine validation
+## Target-machine results and remaining checks
 
-- Qwen3.5-9B vision captioning was smoke-tested on CPU with one selected Q8_0 variant and its projector; the other variant and GPU captioning still require testing.
+- The HauhauCS Q8_0 variant has recorded CPU and RTX 5080 captioning smoke tests. The LM Studio Community Q8_0 variant still needs a comparable live captioning test.
 - A limited real SDXL Base UNet full fine-tune on the RTX 5080 used the user's original settings with RAM gradients, CUDA fp32 optimizer updates, and frozen-VAE caching. Its first two optimizer steps took **77.77 s and 52.15 s**, compared with **160.93 s and 156.57 s** in the earlier run. The first loss matched; the second differed slightly, consistent with possible CPU-versus-GPU fp32 rounding differences. Sampled peak device VRAM was **11,346 / 16,303 MiB**, and training-worker swap was 0 during both steps. The temporary checkpoint saved successfully in 37.9 s. These two steps do not establish output quality or prove that all-component training fits; memory and speed depend on configuration and system activity.
 - An initial auto/disk-gradient trial was stopped by the watchdog during step 2 at **526 MiB of training-worker swap**. A revised disk-mode trial was also stopped before completing step 1, at **1,343 MiB of training-worker swap**. The successful RAM-mode result above does not guarantee that automatic selection will prevent swap or fit other workloads; monitor actual memory use.
 - On November 2, 2026, full-size SDXL Base all-component tests on the RTX 5080 Laptop GPU (16,303 MiB reported VRAM) used a synthetic 1024×1024 dataset, micro batch 1, bf16 forward, fp32 trainable weights, gradient checkpointing, activation offload, and disk AdamW. Both full fine-tuning and rank-16 LoRA failed with CUDA out of memory during the first fp32 VAE encode, before an optimizer step. At failure, the allocation requested 512 MiB with approximately 170 MiB free for full training and 116 MiB free for LoRA. These tests do not rule out other configurations or establish image quality.
 - Reconstruction and fixed-prompt sample comparisons for VAE adaptation.
 - Real checkpoint conversion and loading in the intended external SDXL application.
-- Desktop installation and launch on the user's Ubuntu 26.04.1 system.
+- Clean installation and first launch of the current release on a fresh Ubuntu 26.04.1 system.
 
 GPU access depends on the execution environment and can be unavailable inside a restricted sandbox even when the host driver works. Model weights and training outputs remain outside the installer and source repository.

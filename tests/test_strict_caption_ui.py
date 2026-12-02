@@ -140,13 +140,19 @@ def test_first_import_keeps_paired_text_during_tokenizer_startup(
 
 def test_fresh_project_prompt_presets_match_their_reset_defaults(window, tmp_path):
     from sdxl_trainer.project_prompts import default_prompt_presets, PROMPT_KEYS
+    expected = default_prompt_presets()
+    assert {key: window.caption_form.controls[key].toPlainText() for key in PROMPT_KEYS} == expected["description"]
     project = DatasetProject.create(tmp_path / "fresh-defaults")
     window.set_project(project, created=True)
-    expected = default_prompt_presets()
     assert window._prompt_presets == expected
     for preset in expected:
         choose(window.prompt_preset, preset)
         assert {key: window.caption_form.controls[key].toPlainText() for key in PROMPT_KEYS} == expected[preset]
+        for key in PROMPT_KEYS:
+            window.caption_form.controls[key].setPlainText(f"My {preset} {key}")
+    window.reset_all_caption_settings()
+    assert window._prompt_presets == expected
+    assert json.loads((project.root / "caption-prompts.json").read_text())["prompt_presets"] == expected
 
 
 def test_pasting_sectioned_text_into_one_body_is_rejected_without_saving_a_partial_heading(window, tmp_path):
@@ -197,7 +203,7 @@ def test_structured_draft_is_independent_of_the_four_training_choices(window, tm
     choices = window.training_controls["caption_policy"]
     assert [choices.itemData(i) for i in range(choices.count())] == ["description", "tags", "alternate", "both"]
     assert not hasattr(window, "caption_policy")
-    assert "trim_generated_captions" not in window.caption_form.controls
+    assert not window.caption_form.controls["trim_generated_captions"].isChecked()
     assert "generated_caption_placement" not in window.caption_form.controls
     before = [project.caption_text(entry.id) for entry in project.entries]
     for policy in LABELS:
@@ -462,6 +468,50 @@ def test_generated_append_keeps_all_words_and_existing_text(window, qt_app, tmp_
     assert len(calls) == 3 and not window.test_errors
 
 
+@pytest.mark.parametrize("button,sections", [
+    ("gen_both_button", ("description", "tags")),
+    ("refine_captions_button", ("description",)),
+    ("caption_all_empty_button", ("tags",)),
+])
+def test_generation_can_trim_each_target_before_saving(window, qt_app, tmp_path, monkeypatch, button, sections):
+    project = structured_project(window, tmp_path)
+    window.caption_form.controls["trim_generated_captions"].setChecked(True)
+    if button == "caption_all_empty_button":
+        project.clear_captions([1], target="tags")
+        window.reload_captions()
+    else:
+        window.images.item(1).setSelected(True)
+    original = {entry.id: project.caption_document(entry.id) for entry in project.entries}
+    answer = " ".join(["detail"] * 100)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    install_server(window, monkeypatch, lambda *args: answer)
+    getattr(window, button).click()
+    wait_until(qt_app, lambda: window.task is None)
+    for entry in project.entries:
+        for section in ("description", "tags"):
+            changed = section in sections and (button != "caption_all_empty_button" or entry.id == 1)
+            expected = window.local_counter.truncate(answer) if changed else original[entry.id].body(section)
+            assert project.caption_body(entry.id, section) == expected
+    assert not window.test_errors
+
+
+@pytest.mark.parametrize("existing_words,added", [(0, 75), (73, 2), (75, 0), (91, 0)])
+def test_trimmed_generated_append_preserves_existing_text(window, qt_app, tmp_path, monkeypatch, existing_words, added):
+    project = structured_project(window, tmp_path, count=1)
+    before = " ".join(["original"] * existing_words)
+    project.save_caption_body(1, "tags", before)
+    window.reload_captions()
+    window.caption_view.setCurrentIndex(1)
+    window.caption_form.controls["trim_generated_captions"].setChecked(True)
+    install_server(window, monkeypatch, lambda *args: "extra " * 90)
+    window.gen_append_button.click()
+    wait_until(qt_app, lambda: window.task is None)
+    assert project.caption_body(1, "tags") == ", ".join(filter(None, [before, " ".join(["extra"] * added)]))
+    if not added:
+        assert "no fitting addition" in window.status.text()
+    assert not window.test_errors
+
+
 @pytest.mark.parametrize("modifier,end_row,rows", [
     (Qt.KeyboardModifier.ControlModifier, 0, [0, 2]),
     (Qt.KeyboardModifier.ShiftModifier, 1, [1, 2]),
@@ -572,6 +622,32 @@ def test_inline_manual_tools_follow_view_and_selected_scope_and_skip_locks(windo
     wait_until(qt_app, lambda: window.task is None)
     assert [project.caption_body(n, "description") for n in (1, 2, 3)] == [
         "Description for image 1., New detail", "Description for image 2.", "Description for image 3."]
+
+
+def test_manual_tabs_show_their_own_bulk_input_and_pending_text(window, qt_app, tmp_path):
+    project = structured_project(window, tmp_path)
+    choose(window.caption_workflow, "manual")
+    desc = window.bulk_text
+    desc.setPlainText("Keep this pending description.")
+    bar = window.caption_view
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.tabRect(1).center())
+    tags = window.bulk_text
+    assert tags.isVisible() and not desc.isVisible()
+    assert tags.toPlainText() == "" and tags.placeholderText().endswith("Tags...")
+    assert tags.height() <= window.bulk_inputs.height()
+    tags.setPlainText("\n".join(["Line of pending text"] * 8))
+    tags.moveCursor(QTextCursor.MoveOperation.End)
+    tags.ensureCursorVisible()
+    assert tags.viewport().rect().intersects(tags.cursorRect())
+    tags.setPlainText("Evening light")
+    window.bulk_apply.click()
+    wait_until(qt_app, lambda: window.task is None)
+    assert tags.toPlainText() == "" and project.caption_body(1, "tags").endswith(", Evening light")
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.tabRect(0).center())
+    assert desc.isVisible() and desc.toPlainText() == "Keep this pending description."
+    assert desc.placeholderText().endswith("Description...")
+    window.set_project(DatasetProject.create(tmp_path / "other"), created=True)
+    assert desc.toPlainText() == tags.toPlainText() == ""
 
 
 def test_manual_clear_requires_confirmation_each_time_and_clears_input_only_on_success(

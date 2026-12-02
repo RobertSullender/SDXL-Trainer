@@ -34,6 +34,11 @@ def source_from_dict(value: dict) -> CropSource:
     return CropSource(Path(path), width, height, tuple(identity))
 
 
+def crop_from_row(row: dict) -> ApprovedCrop:
+    return ApprovedCrop(source_from_dict(row["source"]), tuple(row["box"]),
+                        tuple(row["bucket"]) if row["bucket"] is not None else None)
+
+
 def _path(project) -> Path:
     path = Path(project.root) / FILENAME
     if path.is_symlink() or (path.exists() and not path.is_file()):
@@ -140,8 +145,7 @@ def import_approved(project, state: dict, selected_ids=None, *, get_caption_coun
     if not rows:
         save_session(project, state)
         return [], state
-    crops = [ApprovedCrop(source_from_dict(row["source"]), tuple(row["box"]),
-                          tuple(row["bucket"]) if row["bucket"] is not None else None) for row in rows]
+    crops = [crop_from_row(row) for row in rows]
     if not state["allow_upscale"]:
         for crop in crops:
             size = (crop.box[2] - crop.box[0], crop.box[3] - crop.box[1])

@@ -68,7 +68,7 @@ class ImageViewer(QDialog):
         self.image.setObjectName("datasetViewerImage")
         self.view.setWidget(self.image)
 
-        self.actual_size = QCheckBox("Actual size (100%)")
+        self.actual_size = QCheckBox("Actual Size (100%)")
         self.actual_size.setToolTip("Show one screen pixel per image pixel. Scroll to inspect the full image.")
         self.actual_size.toggled.connect(self._set_zoom)
         self.previous_button = QPushButton("Previous")

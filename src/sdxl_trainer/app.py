@@ -13,7 +13,7 @@ import sys
 import uuid
 
 from PySide6.QtCore import Qt, QItemSelectionModel, QLockFile, QPoint, QProcess, QProcessEnvironment, QSignalBlocker, QSize, QTimer
-from PySide6.QtGui import QIcon, QImageReader, QPixmap, QCloseEvent, QTextCursor
+from PySide6.QtGui import QIcon, QImageReader, QKeySequence, QPixmap, QCloseEvent, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog, QGridLayout,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -24,13 +24,13 @@ from PySide6.QtWidgets import (
 
 from . import __version__, file_dialogs
 from .captioning import CaptionConfig, CaptionServer, append_generated_text
-from .caption_policy import check_caption_body
+from .caption_policy import CaptionDocument, check_caption_body
 from .caption_suggestions import ProjectSuggestions, SuggestingCaptionEditor
 from .tokens import TokenCounter
 from .crop_review import CropReviewDialog
 from .dataset import CaptionTrimRequired, DatasetProject, validate_project_name
 from .crop_sessions import (
-    create_session, has_remaining, import_approved, load_session, save_session, source_from_dict, source_to_dict,
+    create_session, crop_from_row, has_remaining, import_approved, load_session, save_session, source_from_dict, source_to_dict,
 )
 from .image_preview import ImagePreview, ImageViewer
 from .paths import atomic_json, config_dir, data_dir, load_settings, migrate_training_defaults, offline_environment, projects_dir
@@ -44,6 +44,7 @@ from .project_training import (
     SHARED_TRAINING_FIELDS, load_project_training_profiles, save_project_training_settings, saved_project_runs,
 )
 from .spelling import SpellChecker
+from .study_dialog import StudyDatasetDialog
 from .training.config import (
     DEFAULT_UNET_LEARNING_RATES, TrainingConfig, checkpoint_run_folder, fast_training_settings,
     has_checkpoint_metadata, preflight, run_checkpoints,
@@ -98,6 +99,7 @@ class Window(QMainWindow):
         self.project = None
         self.entry_id = None
         self._caption_load_error = False
+        self._caption_dirty = False
         self.task = None
         self.process = None
         self._completed_training = False
@@ -170,7 +172,7 @@ class Window(QMainWindow):
         self.activity.setFixedWidth(150)
         self.activity.setRange(0, 1)
         self.activity.setValue(0)
-        self.cancel_button = button("Cancel task", self.cancel_task)
+        self.cancel_button = button("Cancel Task", self.cancel_task)
         self.cancel_button.setEnabled(False)
         bottom.addWidget(self.status, 1)
         bottom.addWidget(self.activity)
@@ -210,47 +212,67 @@ class Window(QMainWindow):
         return viewport, layout
 
     def build_dataset(self):
-        _, layout = self.page("Build a dataset", "Prepare pixels first. Caption what you see. Finalize a separate, verified training snapshot.")
+        page, layout = self.page(
+            "Build a dataset", "Import and crop, describe and tag, study, then, finalize a snapshot of the dataset."
+        )
         row = QHBoxLayout()
-        row.addWidget(button("New project", self.new_project, True))
-        row.addWidget(button("Open project", self.open_project))
-        self.purge_project_button = button("Fully purge project…", self.purge_project)
+        row.addWidget(button("New Project", self.new_project, True))
+        row.addWidget(button("Open Project", self.open_project))
+        self.purge_project_button = button("Fully Purge Project", self.purge_project)
         self.purge_project_button.setEnabled(False)
         self.purge_project_button.setToolTip("Permanently remove this project and everything inside its folder, after confirmation.")
         row.addWidget(self.purge_project_button)
         row.addStretch()
-        row.addWidget(button("Import files…", lambda: self.import_images(False)))
-        row.addWidget(button("Import folder…", lambda: self.import_images(True)))
         layout.addLayout(row)
+
         options = QHBoxLayout()
-        options.addWidget(QLabel("Fit to SDXL bucket"))
+        method_label = QLabel("Method:")
         self.fit = QComboBox()
-        self.fit.addItem("Crop to fill", "crop")
-        self.fit.addItem("Pad to fit", "pad")
+        self.fit.addItem("Crop", "crop")
+        self.fit.addItem("Pad", "pad")
+        self.fit.setToolTip("Crop fills the SDXL bucket by trimming the edges. Pad keeps the whole image and fills the borders.")
+        method_label.setBuddy(self.fit)
+        options.addWidget(method_label)
         options.addWidget(self.fit)
-        options.addWidget(QLabel("Fill color"))
+        pad_label = QLabel("Pad Color:")
+        pad_label.setObjectName("padColorLabel")
         self.background = QLineEdit("#000000")
-        self.background.setMaximumWidth(110)
+        self.background.setObjectName("padColor")
+        self.background.ensurePolished()
+        self.background.setFixedWidth(self.background.fontMetrics().horizontalAdvance("#FFFFFF") + 24)
+        self.background.setToolTip("Background color for padding and transparent pixels when using Pad.")
+        pad_label.setBuddy(self.background)
+        options.addWidget(pad_label)
         options.addWidget(self.background)
-        self.recursive = QCheckBox("Include subfolders")
+
+        def update_pad_color():
+            enabled = self.fit.currentData() == "pad"
+            pad_label.setEnabled(enabled)
+            self.background.setEnabled(enabled)
+
+        self.fit.currentIndexChanged.connect(update_pad_color)
+        update_pad_color()
+        self.recursive = QCheckBox("Include Sub-Folders")
         options.addWidget(self.recursive)
-        self.allow_upscale = QCheckBox("Allow upscaling")
+        self.allow_upscale = QCheckBox("Allow Up-Scaling")
         self.allow_upscale.setChecked(self.settings.get("allow_import_upscale", True) is not False)
         self.allow_upscale.setToolTip("Clear this to skip images that need enlarging to fit the selected crop or pad setting.")
         options.addWidget(self.allow_upscale)
+        self.review_crops = QCheckBox("Review Crops")
+        self.review_crops.setChecked(True)
+        self.review_crops.setToolTip("Review manual crops and SDXL buckets before preparing the draft images.")
+        options.addWidget(self.review_crops)
         options.addStretch()
+        options.addWidget(button("Import Files", lambda: self.import_images(False)))
+        options.addWidget(button("Import Folder", lambda: self.import_images(True)))
         layout.addLayout(options)
         project_row = QHBoxLayout()
         self.project_label = note("No project open · Original images are never modified")
         project_row.addWidget(self.project_label, 1)
-        self.resume_crops_button = button("Resume crops…", self.resume_crop_review)
+        self.resume_crops_button = button("Resume Crops", self.resume_crop_review)
         self.resume_crops_button.setToolTip("Continue this project's saved crop review without importing the folder again.")
         self.resume_crops_button.setEnabled(False)
         project_row.addWidget(self.resume_crops_button)
-        self.review_crops = QCheckBox("Review crops before import")
-        self.review_crops.setChecked(True)
-        self.review_crops.setToolTip("Review manual crops and SDXL buckets before preparing the draft images.")
-        project_row.addWidget(self.review_crops)
         layout.addLayout(project_row)
         splitter = QSplitter()
         self.images = QListWidget()
@@ -277,10 +299,10 @@ class Window(QMainWindow):
         overlay.setObjectName("previewActions")
         overlay_layout = QVBoxLayout(overlay)
         overlay_layout.setContentsMargins(4, 4, 4, 4)
-        self.remove_images_button = button("Remove Image", self.remove_selected_images)
+        self.remove_images_button = button("Remove Image(s)", self.remove_selected_images)
         self.remove_images_button.setToolTip("Remove the selected draft images and their captions.")
-        self.recrop_button = button("Re-crop Image", self.recrop_selected_image)
-        self.recrop_button.setToolTip("Adjust this image's crop while keeping its draft caption.")
+        self.recrop_button = button("Re-Crop Image(s)", self.recrop_selected_image)
+        self.recrop_button.setToolTip("Review crops for the selected unlocked images. Each image keeps its draft caption.")
         overlay_layout.addWidget(self.remove_images_button)
         overlay_layout.addWidget(self.recrop_button)
         canvas.addWidget(overlay, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
@@ -300,15 +322,25 @@ class Window(QMainWindow):
         self.caption_workflow.addItem("Manual:Description/Tags", "manual")
         controls.addWidget(self.caption_workflow)
         controls.addStretch()
+        self.typing_suggestions = QCheckBox("Typing Suggestions")
+        self.typing_suggestions.setChecked(self.settings.get("typing_suggestions", True) is not False)
+        self.typing_suggestions.setToolTip(
+            "Suggest tags and phrases from the open project. Tab accepts, Alt+Up/Down selects, and Esc dismisses."
+        )
+        controls.addWidget(self.typing_suggestions)
         self.caption_lock = QCheckBox("Lock Editing")
         self.caption_lock.setObjectName("captionLock")
-        self.caption_lock.setToolTip("Fill both sections to lock this image's captions. Unlock to edit again.")
-        self.caption_lock.toggled.connect(self.set_current_caption_locked)
+        self.caption_lock.setToolTip("Lock all selected image captions (Ctrl+L) or unlock them (Ctrl+U). "
+                                     "A dash indicates a mix of locked and unlocked images.")
+        self.caption_lock.clicked.connect(self.set_current_caption_locked)
         controls.addWidget(self.caption_lock)
         panel.addLayout(controls)
-        self.caption_suggestions = ProjectSuggestions(self)
+        self.caption_suggestions = ProjectSuggestions(self, enabled=self.typing_suggestions.isChecked())
+        self.typing_suggestions.toggled.connect(self.toggle_typing_suggestions)
         self.caption = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
+        self.caption.setPlaceholderText("Describe the image here, edits are saved automatically.")
         self.tags_caption = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
+        self.tags_caption.setPlaceholderText("Tag the image here, edits are saved automatically.")
         self.caption_tabs = QStackedWidget()
         for editor in (self.caption, self.tags_caption):
             self.caption_tabs.addWidget(editor)
@@ -317,7 +349,24 @@ class Window(QMainWindow):
         self.caption_tabs.currentChanged.connect(self.caption_view.setCurrentIndex)
         panel.addWidget(self.caption_tabs)
         self.tokens_label = note("Select a base model in Training for exact counts")
-        panel.addWidget(self.tokens_label)
+        caption_actions = QHBoxLayout()
+        caption_actions.addWidget(self.tokens_label, 1)
+        self.trim_button = button("Trim:Description/Tags", self.trim_selected_captions)
+        self.trim_button.setToolTip("Trim both sections of selected unlocked images to 77 tokens (Ctrl+T).")
+        caption_actions.addWidget(self.trim_button)
+        panel.addLayout(caption_actions)
+
+        for keys, callback in (
+            ("Ctrl+T", self.trim_selected_captions),
+            ("Ctrl+L", lambda: self.set_current_caption_locked(True)),
+            ("Ctrl+U", lambda: self.set_current_caption_locked(False)),
+            ("Alt+D", lambda: self.focus_caption_section(0)),
+            ("Alt+T", lambda: self.focus_caption_section(1)),
+        ):
+            shortcut = QShortcut(QKeySequence(keys), page)
+            shortcut.activated.connect(callback)
+        self.caption_view.setTabToolTip(0, "Edit Description (Alt+D)")
+        self.caption_view.setTabToolTip(1, "Edit Tags (Alt+T)")
 
         self.generate_tools = QWidget()
         generate = QVBoxLayout(self.generate_tools)
@@ -338,7 +387,7 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         self.refine_captions_button = button("Refine", lambda: self.auto_caption(False, refine=True))
         self.clear_captions_button = button("Clear", self.clear_selected_captions)
-        self.caption_all_empty_button = button("Fill empty sections", lambda: self.auto_caption(True, target="both"))
+        self.caption_all_empty_button = button("Fill Empty Sections", lambda: self.auto_caption(True, target="both"))
         self.caption_all_empty_button.setToolTip("Generate missing Description and Tags across all unlocked draft images.")
         for control in (self.refine_captions_button, self.clear_captions_button, self.caption_all_empty_button):
             row.addWidget(control)
@@ -360,22 +409,33 @@ class Window(QMainWindow):
         row.addWidget(self.bulk_apply)
         row.addStretch()
         manual.addLayout(row)
-        self.bulk_text = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
-        self.bulk_text.setMinimumHeight(38)
-        self.bulk_text.setMaximumHeight(66)
-        self.bulk_text.limit_notice.connect(lambda message: self.status.setText(message))
-        manual.addWidget(self.bulk_text)
+        self.bulk_inputs = QStackedWidget()
+        self.bulk_inputs.setMinimumHeight(38)
+        self.bulk_inputs.setMaximumHeight(66)
+        for section in ("Description", "Tags"):
+            editor = SuggestingCaptionEditor(self.checker, self.caption_suggestions)
+            editor.setMinimumHeight(0)
+            editor.setAccessibleName(f"Bulk {section}")
+            editor.setPlaceholderText(f"Text to apply to the bulk selection for {section}...")
+            editor.limit_notice.connect(lambda message: self.status.setText(message))
+            editor.textChanged.connect(self.update_bulk_controls)
+            self.bulk_inputs.addWidget(editor)
+        manual.addWidget(self.bulk_inputs)
         panel.addWidget(self.manual_tools)
         self.manual_tools.hide()
 
         actions = QHBoxLayout()
         actions.addWidget(note(self.spelling_status), 1)
-        actions.addWidget(button("Finalize dataset…", self.finalize, True))
+        self.study_button = button("Study Dataset", self.study_dataset)
+        self.study_button.setToolTip("Review resolution buckets, caption frequency, and image copies in this draft.")
+        self.study_button.setEnabled(False)
+        actions.addWidget(self.study_button)
+        actions.addWidget(button("Finalize Dataset", self.finalize, True))
         panel.addLayout(actions)
         self.caption_workflow.currentIndexChanged.connect(self.update_caption_workflow)
+        self.caption_tabs.currentChanged.connect(self.bulk_inputs.setCurrentIndex)
         self.caption_tabs.currentChanged.connect(self.update_caption_workflow)
         self.bulk_operation.currentIndexChanged.connect(self.update_bulk_controls)
-        self.bulk_text.textChanged.connect(self.update_bulk_controls)
         self.images.itemSelectionChanged.connect(self.update_clear_captions_button)
         self.update_clear_captions_button()
         splitter.addWidget(right)
@@ -410,12 +470,13 @@ class Window(QMainWindow):
         for name in PROMPT_KEYS:
             control = self.caption_form.controls[name]
             control.textChanged.connect(self.prompt_timer.start)
+        self.caption_form.controls["trim_generated_captions"].toggled.connect(lambda: self.prompt_timer.start())
         layout.addWidget(scroll(self.caption_form), 1)
         layout.addWidget(note(self.spelling_status))
         prompt_actions = QHBoxLayout()
-        self.reset_system_prompt = button("Reset system prompt", lambda: self.reset_project_prompt("system_prompt"))
-        self.reset_user_prompt = button("Reset user prompt", lambda: self.reset_project_prompt("user_prompt"))
-        self.reset_all_caption_settings_button = button("Reset all caption settings", self.reset_all_caption_settings)
+        self.reset_system_prompt = button("Reset System Prompt", lambda: self.reset_project_prompt("system_prompt"))
+        self.reset_user_prompt = button("Reset User Prompt", lambda: self.reset_project_prompt("user_prompt"))
+        self.reset_all_caption_settings_button = button("Reset All Caption Settings", self.reset_all_caption_settings)
         self.reset_all_caption_settings_button.setToolTip(
             "Restore both prompt presets and generation controls. Shared model paths are kept."
         )
@@ -425,9 +486,9 @@ class Window(QMainWindow):
         prompt_actions.addStretch()
         layout.addLayout(prompt_actions)
         refine_actions = QHBoxLayout()
-        self.reset_refine_system_prompt = button("Reset refine system prompt", lambda: self.reset_project_prompt("refine_system_prompt"))
-        self.reset_refine_user_prompt = button("Reset refine user prompt", lambda: self.reset_project_prompt("refine_user_prompt"))
-        self.reset_refine_prompts_button = button("Reset both refine prompts", self.reset_refine_prompts)
+        self.reset_refine_system_prompt = button("Reset Refine System Prompt", lambda: self.reset_project_prompt("refine_system_prompt"))
+        self.reset_refine_user_prompt = button("Reset Refine User Prompt", lambda: self.reset_project_prompt("refine_user_prompt"))
+        self.reset_refine_prompts_button = button("Reset Both Refine Prompts", self.reset_refine_prompts)
         self.reset_refine_prompts_button.setToolTip("Restore only the two Refine prompts for this project.")
         for reset in (self.reset_refine_system_prompt, self.reset_refine_user_prompt, self.reset_refine_prompts_button):
             reset.setEnabled(False)
@@ -435,7 +496,7 @@ class Window(QMainWindow):
         refine_actions.addStretch()
         layout.addLayout(refine_actions)
         layout.addWidget(note("Open or create a project to edit its caption settings. Configure shared model paths in Models & runtime."))
-        self.save_caption_settings_button = button("Save caption settings", self.save_caption_settings, True)
+        self.save_caption_settings_button = button("Save Caption Settings", self.save_caption_settings, True)
         self.save_caption_settings_button.setEnabled(False)
         layout.addWidget(self.save_caption_settings_button)
 
@@ -453,7 +514,7 @@ class Window(QMainWindow):
             form = ConfigForm(config, names)
             form.set_values(initial_values)
             if group == "Files":
-                self.project_dataset_button = button("Choose project dataset…", self.choose_project_dataset)
+                self.project_dataset_button = button("Choose Project Dataset", self.choose_project_dataset)
                 self.project_dataset_button.setEnabled(False)
                 self.project_dataset_button.setToolTip("Choose one bucket or all aspect ratios from an export revision.")
                 form.controls["dataset_path"].layout().addWidget(self.project_dataset_button)
@@ -491,29 +552,29 @@ class Window(QMainWindow):
         layout.addWidget(tabs, 1)
         layout.addWidget(note("VAE adaptation is experimental: reconstruction + KL + a frozen-base latent anchor. Review reconstructions before relying on it. Full training on 16 GB requires measured validation."))
         row = QHBoxLayout()
-        row.addWidget(button("Load recipe…", self.load_recipe))
-        row.addWidget(button("Save recipe…", self.save_recipe))
-        self.fast_training_button = button("Fast training defaults", self.apply_fast_training_defaults)
+        row.addWidget(button("Load Recipe", self.load_recipe))
+        row.addWidget(button("Save Recipe", self.save_recipe))
+        self.fast_training_button = button("Fast Training Defaults", self.apply_fast_training_defaults)
         self.fast_training_button.setToolTip(
             "Apply the fast profile for the selected training method. LoRA uses fused GPU AdamW. "
             "Full fine-tuning uses paged 8-bit AdamW. Keep paths, learning rates, steps, and seed."
         )
         row.addWidget(self.fast_training_button)
         row.addStretch()
-        self.reset_all_training_settings_button = button("Reset all training settings", self.reset_all_training_settings)
+        self.reset_all_training_settings_button = button("Reset All Training Settings", self.reset_all_training_settings)
         self.reset_all_training_settings_button.setToolTip(
             "Choose LoRA or full fine-tune defaults. Keep the model, file variant, dataset, and output paths."
         )
         self.reset_all_training_settings_button.setEnabled(False)
         row.addWidget(self.reset_all_training_settings_button)
-        self.save_training_settings_button = button("Save training settings", self.save_training_settings)
+        self.save_training_settings_button = button("Save Training Settings", self.save_training_settings)
         self.save_training_settings_button.setEnabled(False)
         row.addWidget(self.save_training_settings_button)
         layout.addLayout(row)
         run_actions = QHBoxLayout()
         run_actions.addStretch()
-        run_actions.addWidget(button("Check configuration", self.check_training))
-        self.start_training = button("Start training", self.train, True)
+        run_actions.addWidget(button("Check Configuration", self.check_training))
+        self.start_training = button("Start Training", self.train, True)
         run_actions.addWidget(self.start_training)
         layout.addLayout(run_actions)
         self.training_progress = QProgressBar()
@@ -546,7 +607,7 @@ class Window(QMainWindow):
         form.addRow("Output .safetensors", self.export_output)
         layout.addLayout(form)
         layout.addWidget(note("The checkpoint includes UNet, both text encoders, and VAE. Export preserves component weight precision and requires disk space for the combined file. The original Diffusers result remains available."))
-        layout.addWidget(button("Export merged checkpoint", self.export_checkpoint, True))
+        layout.addWidget(button("Export Merged Checkpoint", self.export_checkpoint, True))
         layout.addStretch()
 
     def build_models(self):
@@ -569,13 +630,13 @@ class Window(QMainWindow):
         fields_layout.addRow("Model library", self.download_dir)
         fields_layout.addRow("Hugging Face token", self.hf_token)
         form.addLayout(fields_layout)
-        form.addWidget(button("Connect & inspect repository", self.inspect_repository, True))
+        form.addWidget(button("Connect && Inspect Repository", self.inspect_repository, True))
         self.remote_files = QListWidget()
         self.remote_files.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
         form.addWidget(self.remote_files, 1)
         self.download_info = note("No connection has been made. Inspect to see file sizes and pin a repository revision.")
         form.addWidget(self.download_info)
-        form.addWidget(button("Download selected files", self.download_selected, True))
+        form.addWidget(button("Download Selected Files", self.download_selected, True))
         tabs.addTab(model_page, "Model downloads")
         runtime_page = QWidget()
         rt = QVBoxLayout(runtime_page)
@@ -595,11 +656,11 @@ class Window(QMainWindow):
         self.shared_training_model = ConfigForm(TrainingConfig(), TRAINING_MODEL_FIELDS)
         self.shared_training_model.set_values(self._saved_training_model())
         rt.addWidget(self.shared_training_model)
-        rt.addWidget(button("Inspect runtime", self.diagnose, True))
+        rt.addWidget(button("Inspect Runtime", self.diagnose, True))
         self.runtime_info = QPlainTextEdit()
         self.runtime_info.setReadOnly(True)
         rt.addWidget(self.runtime_info, 1)
-        rt.addWidget(button("Save settings", self.save_settings))
+        rt.addWidget(button("Save Settings", self.save_settings))
         tabs.addTab(runtime_page, "Local runtime")
         tabs.addTab(self.build_shared_caption_paths(), "Shared caption paths")
         layout.addWidget(tabs, 1)
@@ -636,7 +697,7 @@ class Window(QMainWindow):
             self.shared_caption_paths[name] = field
             form.addRow(label, field)
         layout.addLayout(form)
-        self.save_shared_caption_paths_button = button("Save shared caption paths", self.save_shared_caption_paths, True)
+        self.save_shared_caption_paths_button = button("Save Shared Caption Paths", self.save_shared_caption_paths, True)
         layout.addWidget(self.save_shared_caption_paths_button)
         layout.addStretch()
         return page
@@ -679,12 +740,17 @@ class Window(QMainWindow):
     def save_settings(self):
         if not self.save_project_caption_form() or not self.save_project_training_form():
             return False
-        self.settings.update(runtime_python=self.runtime.value(),
-                             projects_dir=self.projects_location.value(), model_library=self.download_dir.value(),
-                             allow_import_upscale=self.allow_upscale.isChecked(),
-                             last_project=str(self.project.root) if self.project else "")
-        self._save_app_settings(shared_caption_paths=self._shared_caption_path_values(),
-                                shared_training_model=self.shared_training_model.values())
+        try:
+            self._save_app_settings(
+                runtime_python=self.runtime.value(), projects_dir=self.projects_location.value(),
+                model_library=self.download_dir.value(), allow_import_upscale=self.allow_upscale.isChecked(),
+                last_project=str(self.project.root) if self.project else "",
+                shared_caption_paths=self._shared_caption_path_values(),
+                shared_training_model=self.shared_training_model.values(),
+            )
+        except (OSError, ValueError) as exc:
+            self.error(f"Could not save application settings: {exc}")
+            return False
         self.status.setText("Settings saved locally.")
         return True
 
@@ -736,7 +802,7 @@ class Window(QMainWindow):
         if not self.project:
             return
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("Reset all training settings")
+        dialog.setWindowTitle("Reset All Training Settings")
         dialog.setText("Choose the defaults to apply to this project.")
         dialog.setInformativeText(
             f"LoRA uses fused GPU AdamW and a {DEFAULT_UNET_LEARNING_RATES['lora']:.4f} UNet learning rate.\n"
@@ -744,8 +810,8 @@ class Window(QMainWindow):
             "The chosen method's output is kept and its resume selection is cleared. "
             "The shared model and dataset and the other method's settings are kept."
         )
-        lora = dialog.addButton("LoRA defaults", QMessageBox.ButtonRole.AcceptRole)
-        full = dialog.addButton("Full fine-tune defaults", QMessageBox.ButtonRole.AcceptRole)
+        lora = dialog.addButton("LoRA Defaults", QMessageBox.ButtonRole.AcceptRole)
+        full = dialog.addButton("Full Fine-Tune Defaults", QMessageBox.ButtonRole.AcceptRole)
         cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
         dialog.setDefaultButton(cancel)
         dialog.setEscapeButton(cancel)
@@ -827,7 +893,7 @@ class Window(QMainWindow):
         return {name: field.value() for name, field in self.shared_caption_paths.items()}
 
     def _set_project_caption_form(self, values, enabled):
-        synced_fields = PROMPT_KEYS
+        synced_fields = (*PROMPT_KEYS, "trim_generated_captions")
         for name in synced_fields:
             self.caption_form.controls[name].blockSignals(True)
         self.caption_form.set_values(values)
@@ -863,6 +929,8 @@ class Window(QMainWindow):
         saved = load_project_caption_settings(project)
         saved_training, mode_profiles, branch_outputs = load_project_training_profiles(project)
         values = self._caption_defaults | self._shared_caption_path_values()
+        # Projects saved before this option returned kept full generated text.
+        values["trim_generated_captions"] = created
         legacy_project = self._legacy_caption_project
         if not created and legacy_project and Path(legacy_project).expanduser().resolve() == project.root:
             values.update({key: value for key, value in self._legacy_caption.items()
@@ -892,7 +960,7 @@ class Window(QMainWindow):
         self._legacy_training = {}
         self._legacy_training_project = ""
         self.project = project
-        self.bulk_text.load_caption("")
+        self.clear_bulk_inputs()
         self.bulk_operation.setCurrentIndex(0)
         project.caption_counter = self.local_counter
         self._set_project_caption_form(values, True)
@@ -1041,7 +1109,7 @@ class Window(QMainWindow):
                 if self._inside_project(field.value(), old):
                     field.set_value(self._caption_defaults[name])
             self.project = None
-            self.bulk_text.load_caption("")
+            self.clear_bulk_inputs()
             self.bulk_operation.setCurrentIndex(0)
             self._prompt_presets = default_prompt_presets()
             self._prompt_preset = "description"
@@ -1128,11 +1196,13 @@ class Window(QMainWindow):
             count = len(self.project.entries)
             self.project_label.setText(f"{self.project.root} · {count} {'image' if count == 1 else 'images'}")
         self.images.blockSignals(False)
+        self.study_button.setEnabled(self.images.count() > 0)
         if self.images.count():
             index = next((i for i, e in enumerate(self.project.entries) if e.id == select_id), 0)
             self.images.setCurrentRow(index)
         else:
             self.entry_id = None
+            self._caption_dirty = False
             self.loaded_pixmap = QPixmap()
             self.preview.set_image(self.loaded_pixmap)
             self.image_info.setText("RGB PNG · Metadata removed · 64-pixel bucket grid")
@@ -1181,7 +1251,25 @@ class Window(QMainWindow):
                 break
 
     def select_image(self, row):
-        self.save_caption()
+        if not self.save_caption():
+            project, entry_id = self.project, self.entry_id
+            selected = set(self._editor_selected_ids)
+            # A mouse click can finish changing selection after currentRowChanged.
+            # Restore once Qt has completed the click (or programmatic selection).
+            def restore_selection():
+                if self.project is not project or self.entry_id != entry_id:
+                    return
+                with QSignalBlocker(self.images):
+                    for i in range(self.images.count()):
+                        item = self.images.item(i)
+                        number = item.data(Qt.ItemDataRole.UserRole)
+                        if number == entry_id:
+                            self.images.setCurrentRow(i, QItemSelectionModel.SelectionFlag.NoUpdate)
+                            self.images.scrollToItem(item)
+                        item.setSelected(number in selected)
+                self.update_clear_captions_button()
+            QTimer.singleShot(0, self.images, restore_selection)
+            return
         if not self.project or row < 0:
             self.entry_id = None
             for editor in (self.caption, self.tags_caption):
@@ -1199,17 +1287,19 @@ class Window(QMainWindow):
         self.preview.set_image(self.loaded_pixmap)
         self._show_image_info(entry)
         self._load_caption_editors(entry.id)
+        self._editor_selected_ids = self._selected_caption_ids
         self.sync_caption_lock()
         self.request_token_count()
 
     def _load_caption_editors(self, entry_id):
         self.caption_suggestions.dismissed.emit()
         self._caption_load_error = False
+        self._caption_dirty = False
         try:
             doc = self.project.caption_document(entry_id)
             values = (doc.description, doc.tags)
             self.caption_suggestions.remember(entry_id, doc)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             self._caption_load_error = True
             for editor in (self.caption, self.tags_caption):
                 with QSignalBlocker(editor):
@@ -1293,20 +1383,21 @@ class Window(QMainWindow):
         self._queue_thumbnail_load()
 
     def caption_changed(self):
-        if not self.project or self.local_counter is None:
+        if not self.project or self.entry_id is None or self.local_counter is None or self._caption_load_error:
             return
+        self._caption_dirty = True
         self.caption_timer.start()
         self.sync_caption_lock()
         self.request_token_count()
 
     def save_caption(self):
-        if self._caption_load_error:
-            return True  # Keep malformed text on disk, never replace it with stale/empty editors.
+        if not self._caption_dirty or self._caption_load_error:
+            return True
         if self.project is not None and self.entry_id is not None:
             self.caption_timer.stop()
             try:
                 entry = self.project._entry(self.entry_id)
-                if not entry.caption_locked and self.local_counter is not None:
+                if not entry.caption_locked:
                     doc = self.project.caption_document(self.entry_id)
                     edited = doc.with_body("description", self.caption.toPlainText()).with_body("tags", self.tags_caption.toPlainText())
                     if edited != doc:
@@ -1319,59 +1410,104 @@ class Window(QMainWindow):
                         break
                 self._show_image_info(entry)
                 self.request_token_count()
+                self._caption_dirty = False
             except Exception as exc:
                 self.error(str(exc))
                 return False
         return True
 
+    def focus_caption_section(self, index):
+        self.caption_view.setCurrentIndex(index)
+        self.caption_tabs.currentWidget().setFocus()
+
     def sync_caption_lock(self):
         entry = next((entry for entry in self.project.entries if entry.id == self.entry_id), None) if self.project else None
+        total = len(self._selected_caption_ids)
+        unlocked = self._unlocked_selected_count
+        mixed = 0 < unlocked < total
+        checked = Qt.CheckState.Checked if total and not unlocked else Qt.CheckState.Unchecked
         with QSignalBlocker(self.caption_lock):
-            self.caption_lock.setChecked(bool(entry and entry.caption_locked))
+            self.caption_lock.setTristate(mixed)
+            self.caption_lock.setCheckState(Qt.CheckState.PartiallyChecked if mixed else checked)
         filled = self.caption.toPlainText().strip() and self.tags_caption.toPlainText().strip()
-        self.caption_lock.setEnabled(bool(entry and (entry.caption_locked or (filled and self.local_counter is not None and not self._caption_load_error))))
+        checking_visible_pair = self._selected_caption_ids == (self.entry_id,)
+        lockable = self.local_counter is not None and (not checking_visible_pair or (filled and not self._caption_load_error))
+        self.caption_lock.setEnabled(bool(total and (not unlocked or lockable)))
+        self.trim_button.setEnabled(bool(unlocked and self.local_counter is not None))
         for editor in (self.caption, self.tags_caption):
             editor.setReadOnly(entry is None or entry.caption_locked or self.local_counter is None or self._caption_load_error)
 
+    def trim_selected_captions(self):
+        if self.trim_button.isEnabled():
+            self._change_selected_captions("trim")
+
     def set_current_caption_locked(self, locked):
-        if not self.project or self.entry_id is None or self.task or self.process:
+        action = "lock" if locked else "unlock"
+        self._change_selected_captions(action)
+
+    def _change_selected_captions(self, action):
+        project = self.project
+        ids = self._selected_caption_ids
+        if not project or not ids or self.task or self.process or not self.save_caption():
             self.sync_caption_lock()
             return
-        entry = self.project._entry(self.entry_id)
-        if locked and not self.save_caption():
+        if action != "unlock" and self.local_counter is None:
             self.sync_caption_lock()
             return
-        try:
+        # Snapshot the IDs once, including across a confirmation and its retry.
+        self.sync_caption_lock()
+        verb = {"lock": "Locked", "unlock": "Unlocked", "trim": "Trimmed"}[action]
+
+        def work(approve):
+            if action == "trim":
+                return project.trim_captions(ids)
             try:
-                self.project.set_caption_locked(entry.id, bool(locked))
+                return project.set_captions_locked(ids, action == "lock", approve_trim=approve)
             except CaptionTrimRequired as exc:
+                return str(exc)
+
+        def done(result):
+            if isinstance(result, str):
                 choice = QMessageBox.question(
-                    self, "Shorten caption and lock editing?",
-                    f"{exc}\n\nShorten the listed sections to fit both text encoders and lock this caption? "
-                    "Cancel to keep editing the full draft.",
+                    self, "Shorten captions and lock editing?",
+                    f"{result}\n\nShorten the overlong sections to fit both text encoders and lock the selection?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                     QMessageBox.StandardButton.Cancel,
                 )
-                if choice != QMessageBox.StandardButton.Yes:
-                    self.sync_caption_lock()
+                if choice == QMessageBox.StandardButton.Yes:
+                    run(True)
+                return
+            if result:
+                if len(ids) == 1 and self.entry_id in ids:
+                    entry = project._entry(self.entry_id)
+                    self._load_caption_editors(entry.id)
+                    self.images.currentItem().setText(self._image_item_text(entry))
+                    self._show_image_info(entry)
+                    self.request_token_count()
+                else:
+                    self.reload_captions()
+            self.update_clear_captions_button()
+            self.status.setText(f"{verb} {result:,} caption pair{'s' if result != 1 else ''}.")
+            if action == "unlock" and result and self.entry_id in ids:
+                self.caption_tabs.currentWidget().moveCursor(QTextCursor.MoveOperation.End)
+                self.caption_tabs.currentWidget().setFocus()
+
+        def run(approve):
+            if len(ids) == 1:
+                try:
+                    result = work(approve)
+                except Exception as exc:
+                    self.error(str(exc))
                     return
-                self.project.set_caption_locked(entry.id, True, approve_trim=True)
-        except Exception as exc:
-            self.sync_caption_lock()
-            self.error(f"Could not save caption lock: {exc}")
-            return
-        self._load_caption_editors(entry.id)
-        self.request_token_count()
-        for item in self.images.findItems("", Qt.MatchFlag.MatchContains):
-            if item.data(Qt.ItemDataRole.UserRole) == entry.id:
-                item.setText(self._image_item_text(entry))
-                break
-        self._show_image_info(entry)
-        self.update_clear_captions_button()
-        self.status.setText("Caption locked. Unlock it before editing or re-cropping." if locked else "Caption unlocked for editing.")
-        if not locked:
-            self.caption_tabs.currentWidget().moveCursor(QTextCursor.MoveOperation.End)
-            self.caption_tabs.currentWidget().setFocus()
+                done(result)
+                return
+            # Keep scanning, tokenizer work and disk writes off the UI thread.
+            # Prompt after task teardown so an approved retry can use the same worker path.
+            result = []
+            self.run_task("Updating selected captions…", lambda task: work(approve), result.append,
+                          cancellable=False, after_finished=lambda: done(result[0]) if result else None)
+
+        run(False)
 
     def model_changed(self, *_):
         if not self.save_caption():
@@ -1530,9 +1666,8 @@ class Window(QMainWindow):
         self.status.setText(text)
 
     def run_task(self, text, function, done=None, cancellable=True, *, on_finished=None, after_finished=None):
-        if self.task or self.process:
+        if self.task or self.process or not self.save_caption():
             return
-        self.save_caption()
         self.busy(True, text)
         self.cancel_button.setEnabled(cancellable)
         task = Task(function, self)
@@ -1570,7 +1705,9 @@ class Window(QMainWindow):
         if not paths:
             return
         project = self.project
-        fit, background, recursive = self.fit.currentData(), self.background.text(), self.recursive.isChecked()
+        fit = self.fit.currentData()
+        background = self.background.text() if fit == "pad" else "#000000"
+        recursive = self.recursive.isChecked()
         allow_upscale = self.allow_upscale.isChecked()
         if self.review_crops.isChecked():
             self.review_import_crops(project, paths, fit, background, recursive, allow_upscale)
@@ -1647,7 +1784,7 @@ class Window(QMainWindow):
         dialog.deleteLater()
         self.update_resume_crops_button()
         if not accepted:
-            self.status.setText("Crop progress saved. Use Resume crops… to continue.")
+            self.status.setText("Crop progress saved. Use Resume Crops to continue.")
             return
         get_counter = self._import_caption_counter()
 
@@ -1698,72 +1835,127 @@ class Window(QMainWindow):
         except Exception as exc:
             self.error(f"Could not resume crop progress: {exc}")
 
+    def _scan_draft_crop_sources(self, project, paths, on_scanned, *, background, allow_missing):
+        def scan(task=None):
+            sources = {}
+            for index, (entry_id, path) in enumerate(paths.items(), 1):
+                if task is not None:
+                    if task.cancel.is_set():
+                        return None
+                    if index == 1 or index == len(paths) or index % 20 == 0:
+                        task.progress.emit(f"Reading originals for re-crop · {index:,} / {len(paths):,}")
+                if allow_missing and not path.is_file():
+                    sources[entry_id] = None
+                else:
+                    source, = project.scan_crop_sources([path])
+                    sources[entry_id] = source
+            return sources
+
+        if not background:
+            try:
+                sources = scan()
+            except (OSError, ValueError) as exc:
+                self.error(str(exc))
+                return
+            on_scanned(sources)
+            return
+
+        # Release the scan's busy state before showing dialogs or starting
+        # replacement work. A cancelled or failed scan never opens a review.
+        results = []
+        def finished():
+            if task.cancel.is_set():
+                self.status.setText("Re-crop review canceled.")
+            elif results and self.project is project:
+                on_scanned(results[0])
+        self.run_task("Reading originals for re-crop…", scan, results.append, after_finished=finished)
+        task = self.task
+
     def recrop_selected_image(self):
         if not self.project or self.task or self.process:
             return
-        selected = self.images.selectedItems()
-        if len(selected) != 1 or not self.save_caption():
+        selected = {item.data(Qt.ItemDataRole.UserRole) for item in self.images.selectedItems()}
+        if not selected or not self.save_caption():
             return
         project = self.project
-        entry_id = selected[0].data(Qt.ItemDataRole.UserRole)
-        entry = next(entry for entry in project.entries if entry.id == entry_id)
-        if entry.caption_locked:
-            self.status.setText("Unlock this image's caption before re-cropping it.")
+        entries = [entry for entry in project.entries if entry.id in selected and not entry.caption_locked]
+        if not entries:
+            self.status.setText("Unlock a selected image before re-cropping it.")
             return
-        path = Path(entry.source)
-        relocated = False
-        if not path.is_file():
-            path, _ = file_dialogs.get_open_file_name(self, "Locate the original image for this crop", "",
-                "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)", options=FILE_DIALOG_OPTIONS)
-            if not path:
-                return
-            relocated = True
-        try:
-            source, = project.scan_crop_sources([path])
-            if not relocated and entry.source_identity is not None and tuple(entry.source_identity) != source.identity:
+        background = len(entries) > 1
+        def originals_scanned(sources):
+            relocated = {}
+            for entry in entries:
+                if sources[entry.id] is None:
+                    path, _ = file_dialogs.get_open_file_name(self, f"Locate the original for {entry.image}", "",
+                        "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)", options=FILE_DIALOG_OPTIONS)
+                    if not path:
+                        return
+                    relocated[entry.id] = Path(path)
+            if relocated:
+                self._scan_draft_crop_sources(project, relocated,
+                    lambda replacements: self._review_draft_crops(project, entries, sources | replacements, relocated),
+                    background=background, allow_missing=False)
+            else:
+                self._review_draft_crops(project, entries, sources, relocated)
+
+        paths = {entry.id: Path(entry.source) for entry in entries}
+        self._scan_draft_crop_sources(project, paths, originals_scanned, background=background, allow_missing=True)
+
+    def _review_draft_crops(self, project, entries, sources, relocated):
+        rows = []
+        for entry in entries:
+            source = sources[entry.id]
+            reset = entry.id in relocated
+            if not reset and entry.source_identity is not None and tuple(entry.source_identity) != source.identity:
                 answer = QMessageBox.question(self, "Original source changed",
-                    "The original file changed since import. Open its current version for a new crop review?\n\n"
-                    "The draft image is kept until you approve and confirm a replacement.",
+                    f"The original for {entry.image} changed since import. Open its current version for a new crop review?\n\n"
+                    f"{source.path}",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
                 if answer != QMessageBox.StandardButton.Yes:
                     return
-                relocated = True
-        except Exception as exc:
-            self.error(str(exc))
-            return
-        box = entry.source_crop_box or [0, 0, *source.size]
-        if relocated:
-            box = [0, 0, *source.size]
-        recrop_allow_upscale = self.allow_upscale.isChecked()
-        state = {"schema_version": 1, "session_id": uuid.uuid4().hex, "fit": entry.fit,
-                 "background": entry.background, "allow_upscale": self.allow_upscale.isChecked(),
-                 "backdrop": 10, "current": None, "rows": [{"id": uuid.uuid4().hex,
-                 "source": source_to_dict(source), "box": box, "bucket": [entry.width, entry.height], "status": "Pending"}]}
-        dialog = CropReviewDialog([source], entry.fit, entry.background,
-            allow_upscale=self.allow_upscale.isChecked(), caption_config=CaptionConfig(**self.caption_form.values()),
+                reset = True
+            box = [0, 0, *source.size] if reset or not entry.source_crop_box else list(entry.source_crop_box)
+            rows.append({"id": str(entry.id), "draft_name": entry.image, "fit": entry.fit, "background": entry.background,
+                         "source": source_to_dict(source), "box": box, "bucket": [entry.width, entry.height],
+                         "status": "Pending"})
+        allow_upscale = self.allow_upscale.isChecked()
+        first = rows[0]
+        state = {"schema_version": 1, "session_id": uuid.uuid4().hex, "fit": first["fit"],
+                 "background": first["background"], "allow_upscale": allow_upscale, "backdrop": 10,
+                 "current": str(self.entry_id), "rows": rows}
+        dialog = CropReviewDialog([source_from_dict(row["source"]) for row in rows], first["fit"], first["background"],
+            allow_upscale=allow_upscale, caption_config=CaptionConfig(**self.caption_form.values()),
             session_state=state, parent=self)
-        dialog.setWindowTitle(f"Re-crop {entry.image} from the original")
-        dialog.import_button.setText("Replace draft crop")
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        crops = dialog.approved_crops if accepted else ()
+        title = entries[0].image if len(entries) == 1 else f"{len(entries):,} selected images"
+        dialog.setWindowTitle(f"Re-crop {title}")
+        dialog.import_button.setText("Replace Draft Crop" if len(rows) == 1 else "Replace Approved Crops")
+        crops = {}
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            crops = {int(row["id"]): crop_from_row(row) for row in dialog.session_state["rows"]
+                     if row["status"] == "Approved"}
         dialog.deleteLater()
         if not crops:
             return
-        answer = QMessageBox.question(self, "Replace draft crop",
-            f"Replace {entry.image} with the approved crop?\n\n"
-            "Your draft Description and Tags stay with the new crop.",
+        target = f"Img-{next(iter(crops))}.png" if len(crops) == 1 else f"{len(crops):,} draft images"
+        answer = QMessageBox.question(self, "Replace Approved Crops",
+            f"Apply the approved crop to {target}?\n\nEach image keeps its Description and Tags.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         if answer != QMessageBox.StandardButton.Yes:
             return
 
-        def done(changed):
+        def done(_):
+            for index, entry in enumerate(project.entries):
+                if entry.id in crops:
+                    self.images.item(index).setText(self._image_item_text(entry))
+            self._thumbnail_ids.difference_update(crops)
             self.entry_id = None
-            self.refresh_images(entry_id)
-            self.status.setText("Re-crop saved. Review the image and caption before finalizing.")
-            self.caption.setFocus()
-        self.run_task("Replacing the draft crop from the original…",
-            lambda _: project.recrop_image(entry_id, crops[0], allow_upscale=recrop_allow_upscale),
-            done, cancellable=False)
+            self.select_image(self.images.currentRow())
+            self.status.setText(f"Re-cropped {target}. Review the captions before finalizing.")
+            self.caption_tabs.currentWidget().setFocus()
+
+        self.run_task("Replacing approved draft crops…",
+                      lambda _: project.recrop_images(crops, allow_upscale=allow_upscale), done, cancellable=False)
 
     def finish_image_import(self, result, *, skipped_in_review=0, images_only=False):
         imported, skipped = result
@@ -1782,6 +1974,17 @@ class Window(QMainWindow):
     def active_section(self):
         return "tags" if self.caption_tabs.currentIndex() == 1 else "description"
 
+    def toggle_typing_suggestions(self, enabled):
+        try:
+            self._save_app_settings(typing_suggestions=enabled)
+        except (OSError, ValueError) as exc:
+            with QSignalBlocker(self.typing_suggestions):
+                self.typing_suggestions.setChecked(self.caption_suggestions.enabled)
+            self.error(f"Could not save typing suggestions preference: {exc}")
+            return
+        self.caption_suggestions.enabled = enabled
+        self.caption_suggestions.refresh(self.project)
+
     def update_caption_workflow(self):
         self.caption_suggestions.dismissed.emit()
         manual = self.caption_workflow.currentData() == "manual"
@@ -1792,6 +1995,10 @@ class Window(QMainWindow):
 
     def update_clear_captions_button(self):
         ids = {item.data(Qt.ItemDataRole.UserRole) for item in self.images.selectedItems()}
+        self._selected_caption_ids = tuple(sorted(ids))
+        current = self.images.currentItem()
+        if (current.data(Qt.ItemDataRole.UserRole) if current else None) == self.entry_id:
+            self._editor_selected_ids = self._selected_caption_ids
         unlocked = {entry.id for entry in self.project.entries if not entry.caption_locked} if self.project else set()
         self._unlocked_selected_count = len(ids & unlocked)
         selected = self._unlocked_selected_count > 0
@@ -1801,22 +2008,29 @@ class Window(QMainWindow):
             control.setEnabled(bool(selected and ready))
         section = self.active_section().title()
         self.refine_captions_button.setText(f"Refine {section}")
-        self.clear_captions_button.setText(f"Clear {section}…")
+        self.clear_captions_button.setText(f"Clear {section}")
         self.caption_all_empty_button.setEnabled(bool(ready and unlocked))
-        self.recrop_button.setEnabled(len(ids) == 1 and selected)
+        self.recrop_button.setEnabled(selected)
         self.remove_images_button.setEnabled(bool(ids))
         self.update_bulk_controls()
         self.sync_caption_lock()
 
+    @property
+    def bulk_text(self):
+        return self.bulk_inputs.currentWidget()
+
+    def clear_bulk_inputs(self):
+        for i in range(self.bulk_inputs.count()):
+            self.bulk_inputs.widget(i).load_caption("")
+
     def update_bulk_controls(self):
         section = self.active_section().title()
         choice = self.bulk_operation.currentData()
-        self.bulk_text.setPlaceholderText(f"Text to apply to the bulk selection for {section}...")
-        self.bulk_text.setVisible(choice != "clear")
+        self.bulk_inputs.setVisible(choice != "clear")
         self.bulk_text.set_counter(self.local_counter)
         self.bulk_text.setReadOnly(self.project is None)
         count = self._unlocked_selected_count
-        verb = {"prepend": "Prepend to", "append": "Append to", "empty": "Fill empty", "clear": "Clear"}.get(choice)
+        verb = {"prepend": "Prepend to", "append": "Append to", "empty": "Fill Empty", "clear": "Clear"}.get(choice)
         self.bulk_apply.setText(f"{verb} {section} ({count:,})" if verb else "Apply")
         self.bulk_apply.setEnabled(bool(verb and self.local_counter and count and
                                        (choice == "clear" or self.bulk_text.toPlainText().strip())))
@@ -1831,6 +2045,7 @@ class Window(QMainWindow):
             return
         project = self.project
         target = self.active_section()
+        editor = self.bulk_text
         count = len(selected)
         answer = QMessageBox.question(
             self, "Clear selected captions",
@@ -1843,7 +2058,7 @@ class Window(QMainWindow):
 
         def done(changed):
             if reset_bulk_text:
-                self.bulk_text.clear()
+                editor.clear()
             self.reload_captions()
             self.status.setText(f"Cleared {changed} caption{'s' if changed != 1 else ''}.")
 
@@ -1867,7 +2082,8 @@ class Window(QMainWindow):
             self.status.setText("No unlocked images in this selection.")
             return
         target = self.active_section()
-        text = self.bulk_text.toPlainText().strip()
+        editor = self.bulk_text
+        text = editor.toPlainText().strip()
         if not text:
             return
 
@@ -1876,7 +2092,7 @@ class Window(QMainWindow):
                                               append=choice == "append", image_ids=ids, target=target)
 
         def done(changed):
-            self.bulk_text.clear()
+            editor.clear()
             self.reload_captions()
             self.status.setText(f"Updated {target.title()} for {changed} image(s).")
         self.run_task("Updating draft captions…", work, done, cancellable=False)
@@ -1920,6 +2136,7 @@ class Window(QMainWindow):
                 QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
             return
         config = CaptionConfig(**self.caption_form.values())
+        counter = self.local_counter
         presets = {name: dict(value) for name, value in self._prompt_presets.items()}
         errors = []
         for section in {section for _, sections in jobs for section in sections}:
@@ -1931,6 +2148,7 @@ class Window(QMainWindow):
 
         def work(task):
             first_section = jobs[0][1][0]
+            unchanged_appends = 0
             server = CaptionServer(replace(config, **presets[first_section]))
             try:
                 server.start(task.cancel)
@@ -1955,7 +2173,11 @@ class Window(QMainWindow):
                         if getattr(result, "truncated", False):
                             reasons.append(f"{section.title()}: {getattr(result, 'reason', '') or 'Generation did not finish.'}")
                         if append:
-                            text = append_generated_text(existing, text)
+                            text = append_generated_text(existing, text, counter if config.trim_generated_captions else None)
+                            if text == existing and config.trim_generated_captions:
+                                unchanged_appends += 1
+                        elif config.trim_generated_captions:
+                            text = counter.truncate(text)
                         updates[section] = text
                     if task.cancel.is_set():
                         raise InterruptedError("Captioning cancelled; this unfinished pair was not saved.")
@@ -1963,14 +2185,18 @@ class Window(QMainWindow):
                     if previous and append:
                         reasons.insert(0, previous)
                     project.save_generated_bodies(entry.id, updates, "; ".join(dict.fromkeys(reasons)))
-                return len(jobs)
+                return len(jobs), unchanged_appends
             finally:
                 server.stop()
 
-        def complete(count):
+        def complete(result):
             nonlocal completed
             completed = True
-            self.status.setText(f"Processed {count} image{'s' if count != 1 else ''}.")
+            count, unchanged = result
+            message = f"Processed {count} image{'s' if count != 1 else ''}."
+            if unchanged:
+                message += f" Kept the existing text in {unchanged} section(s) with no fitting addition."
+            self.status.setText(message)
             if project.incomplete_captions():
                 self._warn_incomplete_captions()
 
@@ -1986,6 +2212,33 @@ class Window(QMainWindow):
         if pending:
             details = "\n".join(f"{entry.image}: {entry.caption_incomplete_reason}" for entry in pending)
             QMessageBox.warning(self, "Incomplete captions", f"The available text was saved for {len(pending)} incomplete caption(s). Edit or re-caption each one before finalizing:\n\n{details}")
+
+    def study_dataset(self):
+        project = self.project
+        if not project or not project.entries or self.task or self.process:
+            return
+        overrides = {}
+        if self.entry_id is not None and self._caption_dirty and not self._caption_load_error:
+            # Study the latest edit, even if the previous autosave failed.
+            overrides[self.entry_id] = CaptionDocument(description=self.caption.toPlainText(), tags=self.tags_caption.toPlainText())
+        dialog = StudyDatasetDialog(
+            project, self.training_controls["batch_size"].value(),
+            self.training_controls["caption_policy"].currentData(), overrides=overrides, parent=self,
+        )
+
+        def finish(_result):
+            target = dialog.selected_entry_id
+            dialog.deleteLater()
+            if self.project is project and target is not None:
+                for row in range(self.images.count()):
+                    item = self.images.item(row)
+                    if item.data(Qt.ItemDataRole.UserRole) == target:
+                        self.images.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                        self.images.scrollToItem(item)
+                        break
+
+        dialog.finished.connect(finish)
+        dialog.open()
 
     def finalize(self):
         if not self.project or not self.project.entries:
@@ -2461,11 +2714,12 @@ class Window(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent):
         if self.task or self.process:
-            self.error("A task is still running. Use Cancel task and let it finish before closing.")
+            self.error("A task is still running. Use Cancel Task and let it finish before closing.")
             event.ignore()
             return
-        self.save_caption()
-        self.save_settings()
+        if not self.save_caption() or not self.save_settings():
+            event.ignore()
+            return
         self.stop_tokens()
         self.checker.close()
         self.caption_suggestions.refresh(None)

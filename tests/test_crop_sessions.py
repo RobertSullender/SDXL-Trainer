@@ -281,3 +281,30 @@ def test_recrop_changed_original_stops_before_replacing_draft(tmp_path):
     with pytest.raises(ValueError, match="Source changed"):
         project.recrop_image(1, ApprovedCrop(sources[0], (0, 0, 1000, 1000)))
     assert project.image_path(1).read_bytes() == before and project.caption_body(1) == "Keep caption"
+
+
+@pytest.mark.parametrize("failure", ["changed-source", "publish-second"])
+def test_recrop_batch_failures_keep_all_draft_images_and_captions(tmp_path, monkeypatch, failure):
+    project, sources, _ = project_with_sources(tmp_path, 2)
+    project.import_images([source.path for source in sources])
+    old_entries = deepcopy(project.entries)
+    files = [project.root / "project.json", *project.image_dir.iterdir()]
+    before = {path: path.read_bytes() for path in files}
+    crops = {index: ApprovedCrop(source, (0, 0, 1000, 1000), (1024, 1024))
+             for index, source in enumerate(sources, 1)}
+    if failure == "changed-source":
+        Image.new("RGB", sources[1].size, "green").save(sources[1].path)
+        expected_error, expected_message = ValueError, "Source changed"
+    else:
+        real_replace = dataset.os.replace
+        def fail_second(source, target):
+            if Path(source).name == "Img-2.png" and Path(target) == project.image_path(2):
+                raise OSError("simulated write failure")
+            return real_replace(source, target)
+        monkeypatch.setattr(dataset.os, "replace", fail_second)
+        expected_error, expected_message = OSError, "simulated write failure"
+    with pytest.raises(expected_error, match=expected_message):
+        project.recrop_images(crops)
+    assert project.entries == old_entries and DatasetProject.open(project.root).entries == old_entries
+    assert all(path.read_bytes() == data for path, data in before.items())
+    assert not list(project.root.glob(".recrop-*"))

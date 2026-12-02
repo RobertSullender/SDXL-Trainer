@@ -1,5 +1,6 @@
-import torch
 import pytest
+
+torch = pytest.importorskip("torch")
 from sdxl_trainer.training.disk_staging import DiskModuleStager
 
 

@@ -37,6 +37,8 @@ QLineEdit, QPlainTextEdit, QTextBrowser, QSpinBox, QDoubleSpinBox, QComboBox {
  background: #191b28; border: 1px solid #34374e; border-radius: 6px; padding: 7px; selection-background-color: #5c4c97; }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border-color: #9b7aec; }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled { color: #686b80; }
+QLabel#padColorLabel:disabled { color: #797d90; }
+QLineEdit#padColor:disabled { background: #13141c; border-color: #292b39; color: #797d90; }
 QAbstractItemView { background: #151621; alternate-background-color: #191b28; color: #e7e8f4;
  selection-background-color: #343052; selection-color: #d9cbff; outline: none; }
 QListWidget, QListView, QTreeView, QTableView { background: #151621; border: 1px solid #292c40; border-radius: 8px; outline: none; }
@@ -71,7 +73,10 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:hover { border-color: #d3c3ff; background: #34324f; }
 QCheckBox::indicator:checked {
- background: #7353cf; border-color: #c1abff; image: url("@CHECK_ICON@");
+ background: #7353cf; border-color: #c1abff; image: url("@ASSETS@/checkbox-check.svg");
+}
+QCheckBox::indicator:indeterminate {
+ background: #51476e; border-color: #c1abff; image: url("@ASSETS@/checkbox-mixed.svg");
 }
 QCheckBox::indicator:checked:hover { background: #8969e5; border-color: #e2d7ff; }
 QCheckBox::indicator:focus { border-color: #e4d8ff; }
@@ -88,7 +93,7 @@ QScrollBar::handle:horizontal { background: #383852; border-radius: 5px; min-wid
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
 QToolTip { background: #29263c; color: #f0e8ff; border: 1px solid #8d73ca; padding: 6px; }
 QSplitter::handle { background: #2c2e44; }
-""".replace("@CHECK_ICON@", str(Path(__file__).parent / "assets" / "checkbox-check.svg").replace("\\", "/").replace('"', r'\"'))
+""".replace("@ASSETS@", str(Path(__file__).parent / "assets").replace("\\", "/").replace('"', r'\"'))
 
 
 class DarkFusionStyle(QProxyStyle):

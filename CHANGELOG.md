@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.63
+
+- Standardize action button labels across the desktop and crop reviewer. **Browse…** retains its file-picker cue.
+- Refresh the Dataset screenshot and align the README and offline wiki instructions with the current interface.
+- Keep unsaved captions in the editor when a save fails, and handle PNG transparency keys when preparing images.
+- Restore the offline documentation links in the Debian package and the desktop-only test run.
+
+## 0.1.62
+
+- Group the Dataset import method, options, and file and folder buttons on one row. Place **Resume Crops** below the import buttons.
+- Shorten the method choices to **Crop** and **Pad**. Enable **Pad Color** when Pad is selected.
+
+## 0.1.61
+
+- Add **Study Dataset**, a read-only draft report with per-resolution image counts, distinct prepared images and micro-batches per full pass.
+- Inspect tag and description phrase frequencies by caption mode, find missing or unreadable captions and open a matching image in the Dataset editor.
+- Compare caption variants for exact copies and find groups above or below an expected copy count.
+
+## 0.1.60
+
+- Show separate instructions in the empty Description and Tags fields on the Dataset tab.
+
+## 0.1.59
+
+- Align **Typing Suggestions** and **Lock Editing** together at the upper-right edge of the Dataset caption editor.
+
+## 0.1.58
+
+- Add selection-wide trim, lock and unlock beneath the caption editor. Add Dataset shortcuts for those actions and for switching between Description and Tags.
+- Restore the project setting to trim generated captions to 77 tokens. Enable it on new projects and preserve the existing wording when appending to a full field.
+- Make typing suggestions optional, keep Tab completions within the current comma- or period-delimited text, and restore vertical caret movement. Keep separate Manual bulk inputs for Description and Tags.
+- Review multiple selected images in one re-crop window and apply the approved crops together. Update the Dataset action labels and offline instructions.
+
 ## 0.1.57
 
 - Restrict Manual caption operations to selected unlocked images. Default to Append, support Prepend and Fill empty, and confirm each Clear. Clear the bulk input after successful application.
